@@ -18,6 +18,12 @@ dependencies = [
     "soundfile",
     "fastapi",
     "uvicorn",
+    "python-multipart>=0.0.20",   # FastAPI 文件上传必需
+    # qwen-asr 官方声明的运行依赖：
+    "flask",
+    "qwen-omni-utils",
+    "sox",
+    "soynlp==0.0.493",
 ]
 
 [tool.setuptools.packages.find]

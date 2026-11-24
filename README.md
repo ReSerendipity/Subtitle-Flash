@@ -16,15 +16,18 @@
 - 无权重时界面明确显示 `NOT_READY`；有权重后显示真实 `READY / LOADING / ERROR`。
 - ASR 模型按需懒加载；ForcedAligner 仅在需要时间戳时加载，推理后立即释放显存。
 
-## 安装（项目内独立环境，不动全局 Python/torch）
+## 安装（项目内干净隔离环境，不动全局 Python/torch）
 
 ```powershell
-py -3.12 -m venv --system-site-packages .venv   # 复用本机已有 torch/CUDA
+py -3.12 -m venv .venv                          # 不继承系统 site-packages
+.\.venv\Scripts\python.exe -m pip install --index-url https://download.pytorch.org/whl/cu128 "torch==2.11.0+cu128"
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check          # 期望：No broken requirements found.
 ```
 
-`--system-site-packages` 让 venv 继承宿主 PyTorch（本机 2.11.0+cu128），
-依赖只装进 `.venv`，全局环境不被修改。
+依赖全部装在 `.venv` 内并锁定版本；`pip check` 退出码 0。全局环境不被修改。
+（旧版曾用 `--system-site-packages` 复用宿主 torch，会导致宿主 gradio/diffusers 与
+transformers 4.57.6 的 `huggingface-hub<1.0` 约束冲突；现改为完全隔离，已废弃该做法。）
 
 ## 下载权重（仅这两个官方仓库）
 

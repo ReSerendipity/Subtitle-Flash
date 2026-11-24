@@ -2,6 +2,12 @@
 
 用法：SUBTITLE_LITE_REAL=1 .venv/Scripts/python.exe scripts/real_test.py
 输出：results/real_test.json（不进 git）
+
+计时口径（互相独立）：
+- load_seconds     ：仅 engine.ensure_asr()（首次含 CUDA/cuDNN 初始化）
+- warmup_seconds   ：已加载模型上的一次短音频前向（不含加载）
+- infer_seconds    ：整段音频转写（不含加载与对齐）
+- align_seconds    ：仅 ForcedAligner 加载 + 对齐（含对齐器加载，不含 ASR）
 """
 from __future__ import annotations
 
@@ -46,20 +52,31 @@ def main() -> int:
         info = probe(path)
         samples, sr = decode_to_mono_16k(path)
 
+        # 1) 纯加载（首次调用触发懒加载）
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         t0 = time.time()
-        engine.transcribe_chunk(samples[: sr * 5], language)  # warm-up + 触发懒加载
+        engine.ensure_asr()
         load_seconds = round(time.time() - t0, 3)
         mem_after_load_gb = round(torch.cuda.max_memory_allocated() / 1e9, 3)
 
+        # 2) warm-up：已加载模型上的短前向
+        t0 = time.time()
+        engine.transcribe_chunk(samples[: sr * 5], language)
+        warmup_seconds = round(time.time() - t0, 3)
+
+        # 3) 整段推理
         torch.cuda.reset_peak_memory_stats()
         t0 = time.time()
         text, detected = engine.transcribe_chunk(samples, language)
         infer_seconds = round(time.time() - t0, 3)
+        mem_after_infer_gb = round(torch.cuda.max_memory_allocated() / 1e9, 3)
+
+        # 4) 仅对齐（含 ForcedAligner 加载；align 内部会在返回前释放）
+        t0 = time.time()
         words = engine.align(samples, text, detected or language)
-        align_seconds = round(time.time() - t0 - infer_seconds, 3)
-        peak_gb = round(torch.cuda.max_memory_allocated() / 1e9, 3)
+        align_seconds = round(time.time() - t0, 3)
+        mem_after_align_gb = round(torch.cuda.max_memory_allocated() / 1e9, 3)
 
         segs = group_words_into_segments(words, detected or language)
         srt = to_srt(segs)
@@ -76,15 +93,18 @@ def main() -> int:
                 "first_ts": words[0].start if words else None,
                 "last_ts": words[-1].end if words else None,
                 "load_seconds": load_seconds,
+                "warmup_seconds": warmup_seconds,
                 "infer_seconds": infer_seconds,
                 "align_seconds": align_seconds,
                 "peak_vram_gb_after_load": mem_after_load_gb,
-                "peak_vram_gb_total": peak_gb,
+                "peak_vram_gb_after_infer": mem_after_infer_gb,
+                "peak_vram_gb_after_align": mem_after_align_gb,
                 "srt": srt,
             }
         )
-        print(f"[{key}] dur={info.duration:.2f}s load={load_seconds}s infer={infer_seconds}s "
-              f"align={align_seconds}s peak={peak_gb}GB")
+        print(f"[{key}] dur={info.duration:.2f}s load={load_seconds} warmup={warmup_seconds} "
+              f"infer={infer_seconds} align={align_seconds} "
+              f"peak(load/infer/align)={mem_after_load_gb}/{mem_after_infer_gb}/{mem_after_align_gb}GB")
         print(f"[{key}] text={text}")
         print(f"[{key}] ts {words[0].start if words else None}..{words[-1].end if words else None}")
 

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import gc
 import json
 import os
 import threading
@@ -187,10 +188,7 @@ class QwenTranscriber:
         )
 
     @staticmethod
-    def _release(module) -> None:
-        import gc
-
-        del module
+    def _free_vram() -> None:
         gc.collect()
         try:
             import torch
@@ -207,16 +205,19 @@ class QwenTranscriber:
         return result.text, result.language
 
     def align(self, samples: np.ndarray, text: str, language: str) -> List[Word]:
-        """Load the forced aligner, align one chunk, then release its VRAM."""
-        aligner = self._load_aligner()
+        """加载 ForcedAligner、对齐一个分块，然后由调用者侧立即释放（del + gc + empty_cache）。"""
+        aligner = None
         try:
+            aligner = self._load_aligner()
             res = aligner.align(audio=(samples, 16000), text=text, language=language)
             words: List[Word] = []
             for item in res[0].items:
                 words.append(Word(text=item.text, start=float(item.start_time), end=float(item.end_time)))
             return words
         finally:
-            self._release(aligner)
+            # 关键：删除调用者侧最后一个引用，否则 gc 无法回收，显存不会归还。
+            del aligner
+            self._free_vram()
 
     def peak_vram_gb(self) -> float:
         try:

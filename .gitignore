@@ -23,3 +23,7 @@ Thumbs.db
 .DS_Store
 .idea/
 .vscode/
+
+# 备份/历史虚拟环境（不入库）
+.venv-inherited-bak/
+.venv-new/

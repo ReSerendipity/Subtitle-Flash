@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -170,5 +170,14 @@ def _warn_if_ffmpeg_missing() -> None:
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-app.mount("/media", StaticFiles(directory=UPLOAD_DIR), name="media")
+
+
+@app.get("/api/uploads/{name}")
+def get_upload(name: str) -> FileResponse:
+    """安全读取上传目录中的单个文件：禁止路径穿越与子目录。"""
+    if not name or os.path.basename(name) != name or "/" in name or "\\" in name or name in (".", ".."):
+        raise HTTPException(status_code=400, detail="非法文件名")
+    path = os.path.join(UPLOAD_DIR, name)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return FileResponse(path)

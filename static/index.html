@@ -109,13 +109,14 @@ function renderConfig(cfg) {
   const fb = $('ffmpegBadge');
   fb.textContent = cfg.ffmpeg_available ? 'FFmpeg OK' : 'FFmpeg MISSING';
   fb.className = 'badge ' + (cfg.ffmpeg_available ? 'READY' : 'NOT_READY');
+  const esc = escapeHtml;
   $('configBox').innerHTML =
-    '引擎：<code>' + cfg.engine + '</code><br>' +
-    '支持格式：<code>' + cfg.supported_extensions.join(' ') + '</code><br>' +
+    '引擎：<code>' + esc(cfg.engine) + '</code><br>' +
+    '支持格式：<code>' + esc(cfg.supported_extensions.join(' ')) + '</code><br>' +
     cfg.models.map(m =>
-      (m.present ? '✅ ' : '❌ ') + m.name +
-      ' <a href="' + m.url + '" target="_blank">权重</a> / ' +
-      '<a href="' + m.code_url + '" target="_blank">代码</a> · ' + m.weights_license
+      (m.present ? '✅ ' : '❌ ') + esc(m.name) +
+      ' <a href="' + esc(m.url) + '" target="_blank" rel="noreferrer">权重</a> / ' +
+      '<a href="' + esc(m.code_url) + '" target="_blank" rel="noreferrer">代码</a> · ' + esc(m.weights_license)
     ).join('<br>');
 }
 
@@ -132,27 +133,63 @@ function fmt(t) {
          String(s).padStart(2,'0') + '.' + String(r).padStart(3,'0');
 }
 
+// 仅用于拼接我们自身配置中的固定文案；一律先转义再进入 innerHTML。
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+
+// 时间段文本一律通过 DOM 节点写入（textContent / input.value），不拼接 HTML，避免 XSS。
 function renderSegments(job) {
   const box = $('segmentsBox');
+  while (box.firstChild) box.removeChild(box.firstChild);
   if (!job.segments || job.segments.length === 0) {
-    box.innerHTML = '<div class="empty">' +
-      (job.status === 'DONE' ? '无识别结果' : '尚未转写') + '</div>';
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = job.status === 'DONE' ? '无识别结果' : '尚未转写';
+    box.appendChild(empty);
     return;
   }
-  const rows = job.segments.map(seg =>
-    '<tr><td class="time">' + fmt(seg.start) + '<br>' + fmt(seg.end) + '</td>' +
-    '<td><button class="play" data-start="' + seg.start + '">▶</button></td>' +
-    '<td class="text"><input data-id="' + seg.id + '" value="' + seg.text.replace(/"/g, '&quot;') + '" /></td></tr>'
-  ).join('');
-  box.innerHTML = '<table><thead><tr><th>时间</th><th>播放</th><th>文本（可编辑）</th></tr></thead><tbody>' +
-    rows + '</tbody></table>';
-  box.querySelectorAll('button.play').forEach(btn => {
-    btn.onclick = () => {
+  const table = document.createElement('table');
+  const thead = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  ['时间', '播放', '文本（可编辑）'].forEach(label => {
+    const th = document.createElement('th');
+    th.textContent = label;
+    headRow.appendChild(th);
+  });
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+  const tbody = document.createElement('tbody');
+  job.segments.forEach(seg => {
+    const tr = document.createElement('tr');
+    const tdTime = document.createElement('td');
+    tdTime.className = 'time';
+    tdTime.textContent = fmt(seg.start) + ' ' + fmt(seg.end);
+    const tdPlay = document.createElement('td');
+    const playBtn = document.createElement('button');
+    playBtn.className = 'play';
+    playBtn.textContent = '▶';
+    playBtn.onclick = () => {
       const p = $('player');
-      if (p.src) { p.currentTime = parseFloat(btn.dataset.start); p.play(); }
+      if (p.src) { p.currentTime = Number(seg.start) || 0; p.play(); }
       else { alert('请先上传或选择音频文件'); }
     };
+    tdPlay.appendChild(playBtn);
+    const tdText = document.createElement('td');
+    tdText.className = 'text';
+    const input = document.createElement('input');
+    input.dataset.id = String(seg.id);
+    input.value = seg.text;  // 属性赋值由浏览器安全处理
+    tdText.appendChild(input);
+    tr.appendChild(tdTime);
+    tr.appendChild(tdPlay);
+    tr.appendChild(tdText);
+    tbody.appendChild(tr);
   });
+  table.appendChild(tbody);
+  box.appendChild(table);
 }
 
 async function poll() {
@@ -183,7 +220,7 @@ async function startTranscription() {
       fd.append('file', file);
       const up = await api('/api/upload', { method: 'POST', body: fd });
       path = up.path;
-      $('player').src = '/media/' + encodeURIComponent(file.name);
+      $('player').src = '/api/uploads/' + encodeURIComponent(file.name);
     }
     if (!path) { $('errorBox').textContent = '请先选择文件'; return; }
     const job = await api('/api/jobs', {
@@ -214,12 +251,14 @@ $('applyEditBtn').onclick = async () => {
     id: parseInt(inp.dataset.id, 10), text: inp.value
   }));
   try {
-    await api('/api/jobs/' + lastDoneJob + '/segments', {
+    const res = await api('/api/jobs/' + lastDoneJob + '/segments', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(edits)
     });
-    $('stage').textContent = '编辑已保存';
+    const job = await api('/api/jobs/' + lastDoneJob);
+    renderSegments({ ...job, segments: res.segments });
+    $('stage').textContent = '编辑已保存，可点击导出按钮重新导出';
   } catch (e) { $('errorBox').textContent = String(e.message || e); }
 };
 

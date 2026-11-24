@@ -22,5 +22,8 @@ Upstream code repository for both models: https://github.com/QwenLM/Qwen3-ASR (A
 - uvicorn — BSD-3-Clause.
 - numpy — BSD-3-Clause.
 
-These dependencies are installed into the project-local virtualenv only; no
-machine-level Python/torch environment is modified.
+- python-multipart — BSD-3-Clause（FastAPI 文件上传必需，已显式声明）。
+- Flask / qwen-omni-utils / sox / soynlp — `qwen-asr==0.0.6` 官方声明的运行依赖。
+
+所有依赖（含 CUDA 版 PyTorch，来自 https://download.pytorch.org/whl/cu128）都只安装在
+项目本地 `.venv` 内并锁定版本；`pip check` 退出码 0，机器级 Python/torch 未被修改。
