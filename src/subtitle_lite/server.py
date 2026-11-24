@@ -1,0 +1,174 @@
+"""Local web workbench (FastAPI, 127.0.0.1 only)."""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import __version__
+from .audio import SUPPORTED_EXTENSIONS, FfmpegMissingError, UnsupportedFormatError
+from .engine import ModelCatalog, build_engine
+from .formats import to_json, to_srt, to_txt, to_vtt
+from .jobs import STATUS_DONE, JobRunner
+
+ROOT = Path(__file__).resolve().parents[2]  # src/subtitle_lite/server.py -> 项目根
+STATIC_DIR = str(ROOT / "static")
+UPLOAD_DIR = str(ROOT / "data" / "uploads")
+
+catalog = ModelCatalog()
+engine = build_engine(catalog)
+runner = JobRunner(engine)
+
+app = FastAPI(title="Subtitle-Lite", version=__version__)
+
+
+class TranscribeRequest(BaseModel):
+    path: str
+    language: str = "auto"
+    timestamps: bool = True
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    path = os.path.join(STATIC_DIR, "index.html")
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+@app.get("/api/config")
+def get_config() -> dict:
+    engine_status = (
+        {"state": "READY", "error": None}
+        if catalog.ready()
+        else {"state": "NOT_READY", "error": "缺少模型权重，请按 README 下载"}
+    )
+    if hasattr(engine, "status"):
+        try:
+            engine_status = engine.status()
+        except Exception:
+            pass
+    ffmpeg = shutil.which("ffmpeg")
+    models = []
+    for key, rec in catalog.models.items():
+        models.append(
+            {
+                "key": key,
+                "name": rec.name,
+                "url": rec.url,
+                "code_url": rec.code_url,
+                "code_license": rec.code_license,
+                "weights_license": rec.weights_license,
+                "weight_file": rec.weight_file,
+                "weight_bytes": rec.weight_bytes,
+                "weight_sha256": rec.weight_sha256,
+                "present": catalog.weight_present(key),
+                "role": rec.role,
+            }
+        )
+    return {
+        "version": __version__,
+        "engine": engine.name if hasattr(engine, "name") else catalog.engine,
+        "engine_state": engine_status.get("state"),
+        "engine_error": engine_status.get("error"),
+        "ffmpeg": ffmpeg,
+        "ffmpeg_available": bool(ffmpeg),
+        "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
+        "models": models,
+    }
+
+
+@app.post("/api/upload")
+async def upload(file: UploadFile = File(...)) -> dict:
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的格式 {ext}；仅支持 {', '.join(sorted(SUPPORTED_EXTENSIONS))}",
+        )
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    dest = os.path.join(UPLOAD_DIR, os.path.basename(file.filename or "upload"))
+    with open(dest, "wb") as out:
+        shutil.copyfileobj(file.file, out)
+    return {"path": dest}
+
+
+@app.post("/api/jobs")
+def create_job(req: TranscribeRequest) -> dict:
+    if not os.path.isfile(req.path):
+        raise HTTPException(status_code=404, detail=f"文件不存在：{req.path}")
+    if req.language not in ("auto", "zh", "en"):
+        raise HTTPException(status_code=400, detail="language 必须是 auto/zh/en")
+    job = runner.create(req.path, req.language, bool(req.timestamps))
+    return {"job_id": job.id, "status": job.status}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str) -> dict:
+    job = runner.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return job.to_dict()
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> dict:
+    if not runner.cancel(job_id):
+        raise HTTPException(status_code=400, detail="任务不存在或已结束")
+    return {"ok": True}
+
+
+@app.put("/api/jobs/{job_id}/segments")
+def edit_segments(job_id: str, edits: List[dict]) -> dict:
+    try:
+        segs = runner.edit_segments(job_id, edits)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"segments": [s.to_dict(include_words=False) for s in segs]}
+
+
+@app.get("/api/jobs/{job_id}/export")
+def export(job_id: str, fmt: str = "srt") -> PlainTextResponse:
+    job = runner.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if job.status != STATUS_DONE:
+        raise HTTPException(status_code=409, detail="任务尚未完成，无法导出")
+    fmt = fmt.lower()
+    if fmt == "srt":
+        body, media = to_srt(job.segments), "application/x-subrip"
+    elif fmt == "vtt":
+        body, media = to_vtt(job.segments), "text/vtt"
+    elif fmt == "txt":
+        body, media = to_txt(job.segments), "text/plain"
+    elif fmt == "json":
+        body, media = (
+            to_json(
+                job.segments,
+                source=os.path.basename(job.source),
+                language=job.detected_language or job.language,
+                engine=job.engine_name,
+                extra={"duration": job.duration, "word_count": len(job.words)},
+            ),
+            "application/json",
+        )
+    else:
+        raise HTTPException(status_code=400, detail="fmt 必须是 srt/vtt/txt/json")
+    return PlainTextResponse(content=body, media_type=media)
+
+
+@app.on_event("startup")
+def _warn_if_ffmpeg_missing() -> None:
+    if not shutil.which("ffmpeg"):
+        print("[subtitle-lite] 警告：未找到 FFmpeg，MP3/MP4 导入将报错；WAV 仍可用。", file=sys.stderr)
+
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+app.mount("/media", StaticFiles(directory=UPLOAD_DIR), name="media")

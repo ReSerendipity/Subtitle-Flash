@@ -1,0 +1,18 @@
+Subtitle-Lite
+Copyright 2026 Subtitle-Lite contributors
+
+This product includes software developed by the Subtitle-Lite contributors
+licensed under the Apache License, Version 2.0 (the "License").
+
+Model weights are NOT distributed with this project. When downloaded locally,
+the following third-party model weights are governed by their own licenses:
+
+- Qwen3-ASR-0.6B        — © Alibaba Qwen team, Apache-2.0
+  https://huggingface.co/Qwen/Qwen3-ASR-0.6B
+- Qwen3-ForcedAligner-0.6B — © Alibaba Qwen team, Apache-2.0
+  https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B
+
+The Qwen3-ASR inference toolkit (`qwen-asr` PyPI package) is Copyright 2026 the
+Alibaba Qwen team and licensed under Apache-2.0.
+
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0

@@ -1,0 +1,241 @@
+"""Model adapter layer.
+
+- Weights are never bundled; when absent the engine reports NOT_READY and the UI shows it.
+- Qwen3-ASR-0.6B is loaded lazily; Qwen3-ForcedAligner-0.6B is loaded only for timestamp
+  jobs and released (VRAM freed) right after inference.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Protocol
+
+import numpy as np
+
+from .formats import Word
+
+# src/subtitle_lite/engine.py -> src/subtitle_lite -> src -> 项目根
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = str(ROOT / "config" / "models.json")
+
+LANGUAGE_NAMES = {
+    "auto": None,
+    "zh": "Chinese",
+    "en": "English",
+}
+
+ENGINE_STATE_NOT_READY = "NOT_READY"
+ENGINE_STATE_READY = "READY"
+ENGINE_STATE_LOADING = "LOADING"
+ENGINE_STATE_ERROR = "ERROR"
+
+
+class EngineError(Exception):
+    pass
+
+
+@dataclass
+class ModelRecord:
+    key: str
+    name: str
+    repo_id: str
+    url: str
+    code_url: str
+    code_license: str
+    weights_license: str
+    weight_file: str
+    weight_bytes: int
+    weight_sha256: str
+    local_dir: str
+    role: str
+
+
+class ModelCatalog:
+    def __init__(self, path: str = DEFAULT_CONFIG):
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        self.engine = raw["engine"]
+        self.inference = raw.get("inference", {})
+        self.models: Dict[str, ModelRecord] = {}
+        for key, item in raw["models"].items():
+            self.models[key] = ModelRecord(key=key, **item)
+
+    def local_path(self, key: str) -> str:
+        return os.path.normpath(os.path.join(ROOT, self.models[key].local_dir))
+
+    def weight_present(self, key: str) -> bool:
+        rec = self.models[key]
+        path = os.path.join(self.local_path(key), rec.weight_file)
+        return os.path.isfile(path) and os.path.getsize(path) == rec.weight_bytes
+
+    def ready(self) -> bool:
+        return all(self.weight_present(k) for k in self.models)
+
+
+class Transcriber(Protocol):
+    name: str
+
+    def transcribe_chunk(
+        self, samples: np.ndarray, language: Optional[str]
+    ) -> tuple:  # (text, detected_language)
+        ...
+
+    def align(self, samples: np.ndarray, text: str, language: str) -> List[Word]:
+        ...
+
+
+class FakeTranscriber:
+    """Deterministic fake engine used by automated tests (never presented as a real model)."""
+
+    name = "fake"
+
+    def __init__(self, mode: str = "ok"):
+        self.mode = mode
+        self.calls = 0
+
+    def transcribe_chunk(self, samples: np.ndarray, language: Optional[str]) -> tuple:
+        self.calls += 1
+        if self.mode == "error":
+            raise RuntimeError("fake engine failure")
+        seconds = len(samples) / 16000.0
+        if self.mode == "empty" or seconds <= 0:
+            return "", language or "Chinese"
+        text = "这是一段测试语音。This is a test clip." if self.calls % 2 == 1 else "第二段测试内容。"
+        return text, language or "Chinese"
+
+    def align(self, samples: np.ndarray, text: str, language: str) -> List[Word]:
+        chars = [c for c in text if c.strip()]
+        total = max(len(chars), 1)
+        duration = len(samples) / 16000.0
+        step = duration / total
+        return [
+            Word(text=c, start=round(i * step, 3), end=round((i + 1) * step, 3))
+            for i, c in enumerate(chars)
+        ]
+
+
+class QwenTranscriber:
+    """Official Qwen3-ASR transformers backend (Windows native path)."""
+
+    name = "Qwen3-ASR-0.6B"
+
+    def __init__(
+        self,
+        catalog: ModelCatalog,
+        device: str = "cuda:0",
+        dtype: str = "bfloat16",
+        max_new_tokens: int = 512,
+        max_inference_batch_size: int = 8,
+    ):
+        self.catalog = catalog
+        self.device = device
+        self.dtype_name = dtype
+        self.max_new_tokens = max_new_tokens
+        self.max_inference_batch_size = max_inference_batch_size
+        self._asr = None
+        self.state = ENGINE_STATE_NOT_READY if not catalog.ready() else ENGINE_STATE_READY
+        self.error: Optional[str] = None
+        self._lock = threading.Lock()
+
+    # ---- loading -----------------------------------------------------------
+    def _torch_dtype(self):
+        import torch
+
+        return {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[
+            self.dtype_name
+        ]
+
+    def ensure_asr(self):
+        """Load Qwen3-ASR-0.6B lazily; returns the model wrapper."""
+        if self._asr is not None:
+            return self._asr
+        with self._lock:
+            if self._asr is not None:
+                return self._asr
+            if not self.catalog.weight_present("asr"):
+                self.state = ENGINE_STATE_NOT_READY
+                raise EngineError("Qwen3-ASR-0.6B 权重不存在（NOT_READY）")
+            self.state = ENGINE_STATE_LOADING
+            try:
+                from qwen_asr import Qwen3ASRModel
+
+                self._asr = Qwen3ASRModel.from_pretrained(
+                    self.catalog.local_path("asr"),
+                    dtype=self._torch_dtype(),
+                    device_map=self.device,
+                    max_inference_batch_size=self.max_inference_batch_size,
+                    max_new_tokens=self.max_new_tokens,
+                )
+                self.state = ENGINE_STATE_READY
+                self.error = None
+            except Exception as exc:  # noqa: BLE001 - surfaced to the UI as ERROR
+                self.state = ENGINE_STATE_ERROR
+                self.error = f"{type(exc).__name__}: {exc}"
+                raise EngineError(self.error) from exc
+            return self._asr
+
+    def _load_aligner(self):
+        from qwen_asr import Qwen3ForcedAligner
+
+        return Qwen3ForcedAligner.from_pretrained(
+            self.catalog.local_path("aligner"),
+            dtype=self._torch_dtype(),
+            device_map=self.device,
+        )
+
+    @staticmethod
+    def _release(module) -> None:
+        import gc
+
+        del module
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    # ---- inference ---------------------------------------------------------
+    def transcribe_chunk(self, samples: np.ndarray, language: Optional[str]) -> tuple:
+        model = self.ensure_asr()
+        result = model.transcribe(audio=(samples, 16000), language=language)[0]
+        return result.text, result.language
+
+    def align(self, samples: np.ndarray, text: str, language: str) -> List[Word]:
+        """Load the forced aligner, align one chunk, then release its VRAM."""
+        aligner = self._load_aligner()
+        try:
+            res = aligner.align(audio=(samples, 16000), text=text, language=language)
+            words: List[Word] = []
+            for item in res[0].items:
+                words.append(Word(text=item.text, start=float(item.start_time), end=float(item.end_time)))
+            return words
+        finally:
+            self._release(aligner)
+
+    def peak_vram_gb(self) -> float:
+        try:
+            import torch
+
+            return round(torch.cuda.max_memory_allocated() / 1e9, 3)
+        except Exception:
+            return 0.0
+
+    def status(self) -> dict:
+        return {
+            "state": self.state,
+            "error": self.error,
+            "asr_loaded": self._asr is not None,
+        }
+
+
+def build_engine(catalog: Optional[ModelCatalog] = None, fake_mode: Optional[str] = None) -> Transcriber:
+    catalog = catalog or ModelCatalog()
+    if fake_mode is not None:
+        return FakeTranscriber(mode=fake_mode)
+    return QwenTranscriber(catalog)

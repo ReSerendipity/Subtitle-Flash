@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Subtitle-Lite</title>
+<style>
+  :root { --bg:#0f1216; --panel:#181d24; --line:#2a323c; --fg:#e6edf3; --dim:#9aa7b4; --accent:#3fb950; --warn:#d29922; --err:#f85149; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+  h1 { font-size:18px; margin:0; }
+  .badge { padding:3px 10px; border-radius:12px; font-size:12px; font-weight:600; letter-spacing:.3px; }
+  .NOT_READY { background:#3d2d00; color:var(--warn); border:1px solid var(--warn); }
+  .READY { background:#0f2f16; color:var(--accent); border:1px solid var(--accent); }
+  .LOADING { background:#10233f; color:#58a6ff; border:1px solid #58a6ff; }
+  .ERROR { background:#3d1113; color:var(--err); border:1px solid var(--err); }
+  main { display:grid; grid-template-columns: 320px 1fr; gap:16px; padding:16px 20px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  label { display:block; font-size:12px; color:var(--dim); margin:10px 0 4px; }
+  input[type=file], select { width:100%; }
+  button { cursor:pointer; border:1px solid var(--line); background:#21262d; color:var(--fg); border-radius:6px; padding:6px 12px; font-size:13px; }
+  button.primary { background:#238636; border-color:#2ea043; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+  .progress { height:8px; background:#0b0e12; border:1px solid var(--line); border-radius:4px; overflow:hidden; margin-top:10px; }
+  .progress > div { height:100%; width:0%; background:var(--accent); transition:width .2s; }
+  .stage { font-size:12px; color:var(--dim); margin-top:6px; min-height:16px; }
+  .error-box { color:var(--err); font-size:12px; margin-top:8px; white-space:pre-wrap; }
+  audio { width:100%; margin-top:10px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { border-bottom:1px solid var(--line); padding:6px 8px; text-align:left; vertical-align:top; }
+  th { color:var(--dim); font-weight:600; font-size:12px; }
+  td.time { font-variant-numeric: tabular-nums; color:var(--dim); white-space:nowrap; }
+  td.text input { width:100%; background:#0b0e12; color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:3px 6px; }
+  .models { font-size:12px; color:var(--dim); margin-top:10px; line-height:1.6; }
+  .models code { color:var(--fg); }
+  .empty { color:var(--dim); font-size:13px; padding:18px; text-align:center; }
+  a { color:#58a6ff; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Subtitle-Lite</h1>
+  <span id="engineBadge" class="badge NOT_READY">NOT_READY</span>
+  <span id="ffmpegBadge" class="badge READY">FFmpeg</span>
+  <span style="flex:1"></span>
+  <span id="modelSummary" class="models"></span>
+</header>
+<main>
+  <section class="panel">
+    <label for="fileInput">音频 / 视频文件</label>
+    <input id="fileInput" type="file" accept=".wav,.mp3,.mp4,.m4a,.mkv,.mov,.webm" />
+    <label for="langSelect">语言</label>
+    <select id="langSelect">
+      <option value="auto">自动检测</option>
+      <option value="zh" selected>中文</option>
+      <option value="en">英文</option>
+    </select>
+    <label style="display:flex;align-items:center;gap:6px;margin-top:12px;">
+      <input id="tsCheck" type="checkbox" checked /> 生成时间戳（加载 ForcedAligner）
+    </label>
+    <div class="row">
+      <button id="transcribeBtn" class="primary">开始转写</button>
+      <button id="cancelBtn" disabled>取消</button>
+    </div>
+    <div class="progress"><div id="bar"></div></div>
+    <div id="stage" class="stage"></div>
+    <div id="errorBox" class="error-box"></div>
+    <div class="models" id="configBox"></div>
+  </section>
+  <section class="panel">
+    <div class="row" style="margin-top:0">
+      <strong style="font-size:14px;">时间段列表</strong>
+      <span style="flex:1"></span>
+      <button id="applyEditBtn">保存编辑并重新导出</button>
+      <button data-export="srt">导出 SRT</button>
+      <button data-export="vtt">导出 VTT</button>
+      <button data-export="txt">导出 TXT</button>
+      <button data-export="json">导出 JSON</button>
+    </div>
+    <audio id="player" controls></audio>
+    <div id="segmentsBox"><div class="empty">尚未转写</div></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let currentJob = null;
+let lastDoneJob = null;
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  if (!res.ok) {
+    let detail = res.statusText;
+    try { detail = (await res.json()).detail; } catch (e) {}
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+function setBadge(text) {
+  const b = $('engineBadge');
+  b.textContent = text;
+  b.className = 'badge ' + text;
+}
+
+function renderConfig(cfg) {
+  setBadge(cfg.engine_state || 'NOT_READY');
+  const fb = $('ffmpegBadge');
+  fb.textContent = cfg.ffmpeg_available ? 'FFmpeg OK' : 'FFmpeg MISSING';
+  fb.className = 'badge ' + (cfg.ffmpeg_available ? 'READY' : 'NOT_READY');
+  $('configBox').innerHTML =
+    '引擎：<code>' + cfg.engine + '</code><br>' +
+    '支持格式：<code>' + cfg.supported_extensions.join(' ') + '</code><br>' +
+    cfg.models.map(m =>
+      (m.present ? '✅ ' : '❌ ') + m.name +
+      ' <a href="' + m.url + '" target="_blank">权重</a> / ' +
+      '<a href="' + m.code_url + '" target="_blank">代码</a> · ' + m.weights_license
+    ).join('<br>');
+}
+
+async function refreshConfig() {
+  try { renderConfig(await api('/api/config')); }
+  catch (e) { $('configBox').textContent = '配置读取失败：' + e.message; }
+}
+
+function fmt(t) {
+  const ms = Math.round(t * 1000);
+  const h = Math.floor(ms / 3600000), m = Math.floor((ms % 3600000) / 60000),
+        s = Math.floor((ms % 60000) / 1000), r = ms % 1000;
+  return String(h).padStart(2,'0') + ':' + String(m).padStart(2,'0') + ':' +
+         String(s).padStart(2,'0') + '.' + String(r).padStart(3,'0');
+}
+
+function renderSegments(job) {
+  const box = $('segmentsBox');
+  if (!job.segments || job.segments.length === 0) {
+    box.innerHTML = '<div class="empty">' +
+      (job.status === 'DONE' ? '无识别结果' : '尚未转写') + '</div>';
+    return;
+  }
+  const rows = job.segments.map(seg =>
+    '<tr><td class="time">' + fmt(seg.start) + '<br>' + fmt(seg.end) + '</td>' +
+    '<td><button class="play" data-start="' + seg.start + '">▶</button></td>' +
+    '<td class="text"><input data-id="' + seg.id + '" value="' + seg.text.replace(/"/g, '&quot;') + '" /></td></tr>'
+  ).join('');
+  box.innerHTML = '<table><thead><tr><th>时间</th><th>播放</th><th>文本（可编辑）</th></tr></thead><tbody>' +
+    rows + '</tbody></table>';
+  box.querySelectorAll('button.play').forEach(btn => {
+    btn.onclick = () => {
+      const p = $('player');
+      if (p.src) { p.currentTime = parseFloat(btn.dataset.start); p.play(); }
+      else { alert('请先上传或选择音频文件'); }
+    };
+  });
+}
+
+async function poll() {
+  if (!currentJob) return;
+  const job = await api('/api/jobs/' + currentJob);
+  $('bar').style.width = Math.round(job.progress * 100) + '%';
+  $('stage').textContent = job.stage || '';
+  if (job.error) $('errorBox').textContent = job.error;
+  if (['DONE', 'ERROR', 'CANCELLED'].includes(job.status)) {
+    renderSegments(job);
+    if (job.status === 'DONE') lastDoneJob = currentJob;
+    $('transcribeBtn').disabled = false;
+    $('cancelBtn').disabled = true;
+    setBadge(job.status === 'ERROR' ? 'ERROR' : 'READY');
+    currentJob = null;
+    return;
+  }
+  setTimeout(poll, 700);
+}
+
+async function startTranscription() {
+  $('errorBox').textContent = '';
+  let path = null;
+  const file = $('fileInput').files[0];
+  try {
+    if (file) {
+      const fd = new FormData();
+      fd.append('file', file);
+      const up = await api('/api/upload', { method: 'POST', body: fd });
+      path = up.path;
+      $('player').src = '/media/' + encodeURIComponent(file.name);
+    }
+    if (!path) { $('errorBox').textContent = '请先选择文件'; return; }
+    const job = await api('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, language: $('langSelect').value, timestamps: $('tsCheck').checked })
+    });
+    currentJob = job.job_id;
+    $('transcribeBtn').disabled = true;
+    $('cancelBtn').disabled = false;
+    $('bar').style.width = '0%';
+    poll();
+  } catch (e) {
+    $('errorBox').textContent = String(e.message || e);
+  }
+}
+
+$('transcribeBtn').onclick = startTranscription;
+
+$('cancelBtn').onclick = async () => {
+  if (!currentJob) return;
+  try { await api('/api/jobs/' + currentJob + '/cancel', { method: 'POST' }); } catch (e) {}
+};
+
+$('applyEditBtn').onclick = async () => {
+  if (!lastDoneJob) { alert('请先完成一次转写'); return; }
+  const edits = Array.from(document.querySelectorAll('#segmentsBox input[data-id]')).map(inp => ({
+    id: parseInt(inp.dataset.id, 10), text: inp.value
+  }));
+  try {
+    await api('/api/jobs/' + lastDoneJob + '/segments', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(edits)
+    });
+    $('stage').textContent = '编辑已保存';
+  } catch (e) { $('errorBox').textContent = String(e.message || e); }
+};
+
+document.querySelectorAll('[data-export]').forEach(btn => {
+  btn.onclick = () => {
+    if (!lastDoneJob) { alert('请先完成一次转写'); return; }
+    window.location = '/api/jobs/' + lastDoneJob + '/export?fmt=' + btn.dataset.export;
+  };
+});
+
+refreshConfig();
+</script>
+</body>
+</html>

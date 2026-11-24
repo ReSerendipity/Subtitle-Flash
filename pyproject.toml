@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "subtitle-lite"
+version = "0.1.0"
+description = "Local Chinese/English speech-to-subtitle workbench (Qwen3-ASR 0.6B + ForcedAligner)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "qwen-asr==0.0.6",
+    "transformers==4.57.6",
+    "accelerate==1.12.0",
+    "nagisa==0.2.11",
+    "librosa",
+    "soundfile",
+    "fastapi",
+    "uvicorn",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "real: 真实 Qwen 权重推理测试（需本地已下载权重，设置 SUBTITLE_LITE_REAL=1 才运行）",
+]

@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Model weights (never commit; see README/docs-MODELS.md)
+models/
+.hf_cache/
+*.safetensors
+
+# Runtime data / uploads
+data/uploads/
+data/jobs/
+results/
+.scratch/
+.benchmarks/
+
+# OS / editor
+Thumbs.db
+.DS_Store
+.idea/
+.vscode/
