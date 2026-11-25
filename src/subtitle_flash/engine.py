@@ -20,7 +20,7 @@ from .formats import Word
 
 # src/subtitle_flash/engine.py -> src/subtitle_flash -> src -> 项目根
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG = str(ROOT / "config" / "models.json")
+DEFAULT_CONFIG = os.environ.get("SUBTITLE_FLASH_CONFIG", str(ROOT / "config" / "models.json"))
 
 LANGUAGE_NAMES = {
     "auto": None,

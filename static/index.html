@@ -106,6 +106,7 @@ function setBadge(text) {
 
 function renderConfig(cfg) {
   setBadge(cfg.engine_state || 'NOT_READY');
+  $('transcribeBtn').disabled = (cfg.engine_state || 'NOT_READY') !== 'READY';
   const fb = $('ffmpegBadge');
   fb.textContent = cfg.ffmpeg_available ? 'FFmpeg OK' : 'FFmpeg MISSING';
   fb.className = 'badge ' + (cfg.ffmpeg_available ? 'READY' : 'NOT_READY');
