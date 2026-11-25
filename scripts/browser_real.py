@@ -293,9 +293,9 @@ def main(argv=None) -> int:
         ["engine_not_ready", "notready_badge", "weights_absent_in_prepare", "file_selected",
          "transcribe_disabled_in_not_ready", "no_upload_or_job"]
         if args.prepare_only
-        else ["engine_ready", "weights_present_in_real", "ffmpeg_available", "file_selected",
-              "job_done", "segments_rendered", "segments_chinese", "edit_applied",
-              "srt_downloaded", "srt_content_valid", "player_ready"]
+        else ["engine_ready", "no_demo", "weights_present_in_real", "ffmpeg_available",
+              "file_selected", "job_done", "segments_rendered", "segments_chinese",
+              "edit_applied", "srt_downloaded", "srt_content_valid", "player_ready"]
     )
     ok = (
         not error_msg
