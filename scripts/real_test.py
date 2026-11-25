@@ -1,6 +1,6 @@
 """真实模型实测：中文/英文各一次转写 + ForcedAligner 时间戳，记录指标。
 
-用法：SUBTITLE_LITE_REAL=1 .venv/Scripts/python.exe scripts/real_test.py
+用法：SUBTITLE_FLASH_REAL=1 .venv/Scripts/python.exe scripts/real_test.py
 输出：results/real_test.json（不进 git）
 
 计时口径（互相独立）：
@@ -19,9 +19,9 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from subtitle_lite.audio import decode_to_mono_16k, probe  # noqa: E402
-from subtitle_lite.engine import ModelCatalog, build_engine  # noqa: E402
-from subtitle_lite.formats import group_words_into_segments, to_srt  # noqa: E402
+from subtitle_flash.audio import decode_to_mono_16k, probe  # noqa: E402
+from subtitle_flash.engine import ModelCatalog, build_engine  # noqa: E402
+from subtitle_flash.formats import group_words_into_segments, to_srt  # noqa: E402
 
 CASES = [
     ("zh", "Chinese", os.path.join(ROOT, "assets", "samples", "zh_16k.wav")),

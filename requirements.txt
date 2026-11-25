@@ -1,4 +1,4 @@
-# Subtitle-Lite 项目内依赖（安装到项目 .venv，不改全局 Python/torch）
+# Subtitle-Flash 项目内依赖（安装到项目 .venv，不改全局 Python/torch）
 # torch 需可用 CUDA：本机安装 torch==2.11.0+cu128
 #   pip install --index-url https://download.pytorch.org/whl/cu128 "torch==2.11.0+cu128"
 

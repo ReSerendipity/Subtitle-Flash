@@ -8,9 +8,9 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from subtitle_lite import server
-from subtitle_lite.engine import FakeTranscriber
-from subtitle_lite.jobs import JobRunner
+from subtitle_flash import server
+from subtitle_flash.engine import FakeTranscriber
+from subtitle_flash.jobs import JobRunner
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZH_WAV = os.path.join(ROOT, "assets", "samples", "zh_16k.wav")
@@ -51,7 +51,7 @@ def test_config_reports_ready_when_weights_present():
 def test_index_page_served():
     resp = client.get("/")
     assert resp.status_code == 200
-    assert "Subtitle-Lite" in resp.text
+    assert "Subtitle-Flash" in resp.text
 
 
 def test_edit_segments_then_export_reflects_edit():

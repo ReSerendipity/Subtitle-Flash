@@ -2,7 +2,7 @@
 import json
 import re
 
-from subtitle_lite.formats import (
+from subtitle_flash.formats import (
     SRT_TIME_LINE,
     Segment,
     Word,
@@ -49,7 +49,7 @@ def test_srt_uses_comma_milliseconds_not_dot():
 
 
 def test_clamp_negative_and_empty_segments():
-    from subtitle_lite.formats import clamp_segments
+    from subtitle_flash.formats import clamp_segments
 
     segs = [
         Segment(id=1, start=-1.0, end=-0.5, text="负数"),

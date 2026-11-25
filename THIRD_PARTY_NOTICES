@@ -1,7 +1,7 @@
 # Third-party notices
 
 ## Project code
-Subtitle-Lite source code: Apache-2.0 (see LICENSE).
+Subtitle-Flash source code: Apache-2.0 (see LICENSE).
 
 ## Model weights (downloaded on demand, never bundled)
 | Model | Upstream | Code license | Weights license |

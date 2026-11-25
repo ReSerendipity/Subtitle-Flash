@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from subtitle_lite import server
-from subtitle_lite.engine import (
+from subtitle_flash import server
+from subtitle_flash.engine import (
     ENGINE_STATE_ERROR,
     ENGINE_STATE_LOADING,
     ENGINE_STATE_NOT_READY,

@@ -6,7 +6,7 @@ import wave
 import numpy as np
 import pytest
 
-from subtitle_lite.audio import (
+from subtitle_flash.audio import (
     AudioError,
     EmptyAudioError,
     FfmpegMissingError,
@@ -72,7 +72,7 @@ def test_mp3_uses_local_ffmpeg(tmp_path):
     src = tmp_path / "tone.wav"
     _write_wav(str(src), frames=16000)
     mp3 = tmp_path / "tone.mp3"
-    from subtitle_lite.audio import _require_ffmpeg
+    from subtitle_flash.audio import _require_ffmpeg
     import subprocess
 
     proc = subprocess.run(

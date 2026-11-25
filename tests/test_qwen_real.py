@@ -1,4 +1,4 @@
-"""真实 Qwen 权重推理测试（单独标记，仅在设置 SUBTITLE_LITE_REAL=1 且权重已下载时运行）。
+"""真实 Qwen 权重推理测试（单独标记，仅在设置 SUBTITLE_FLASH_REAL=1 且权重已下载时运行）。
 
 这些断言使用真实 GPU 推理结果，绝不使用 mock。
 """
@@ -6,20 +6,20 @@ import os
 
 import pytest
 
-from subtitle_lite.engine import ModelCatalog, build_engine
-from subtitle_lite.jobs import STATUS_DONE, JobRunner
+from subtitle_flash.engine import ModelCatalog, build_engine
+from subtitle_flash.jobs import STATUS_DONE, JobRunner
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZH_WAV = os.path.join(ROOT, "assets", "samples", "zh_16k.wav")
 EN_WAV = os.path.join(ROOT, "assets", "samples", "en_16k.wav")
 
 _catalog = ModelCatalog()
-_available = _catalog.ready() and os.environ.get("SUBTITLE_LITE_REAL") == "1"
+_available = _catalog.ready() and os.environ.get("SUBTITLE_FLASH_REAL") == "1"
 pytestmark = [
     pytest.mark.real,
     pytest.mark.skipif(
         not _available,
-        reason="未设置 SUBTITLE_LITE_REAL=1 或权重未下载（真实模型测试需显式开启）",
+        reason="未设置 SUBTITLE_FLASH_REAL=1 或权重未下载（真实模型测试需显式开启）",
     ),
 ]
 
@@ -63,7 +63,7 @@ def test_real_en_transcription_and_timestamps(runner):
     _wait(job)
     assert job.status == STATUS_DONE, job.error
     text = " ".join(seg.text for seg in job.segments).lower()
-    assert "subtitle lite" in text or "subtitle" in text, f"英文关键词缺失：{text}"
+    assert "subtitle flash" in text or "subtitle" in text, f"英文关键词缺失：{text}"
     assert job.detected_language.lower().startswith("english")
     assert job.words
     last_end = max(w.end for w in job.words)

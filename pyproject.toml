@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "subtitle-lite"
+name = "subtitle-flash"
 version = "0.1.0"
 description = "Local Chinese/English speech-to-subtitle workbench (Qwen3-ASR 0.6B + ForcedAligner)."
 readme = "README.md"
@@ -32,5 +32,5 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "real: 真实 Qwen 权重推理测试（需本地已下载权重，设置 SUBTITLE_LITE_REAL=1 才运行）",
+    "real: 真实 Qwen 权重推理测试（需本地已下载权重，设置 SUBTITLE_FLASH_REAL=1 才运行）",
 ]

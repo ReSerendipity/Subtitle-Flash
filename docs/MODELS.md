@@ -1,6 +1,6 @@
 # Models
 
-Subtitle-Lite 首版只使用两个 Qwen 官方模型。**权重不入库、不随安装包分发**，
+Subtitle-Flash 首版只使用两个 Qwen 官方模型。**权重不入库、不随安装包分发**，
 由用户按 README 说明自行下载到 `models/`（已在 `.gitignore` 中排除）。
 
 ## 1. Qwen3-ASR-0.6B（语音识别）

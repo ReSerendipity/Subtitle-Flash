@@ -18,7 +18,7 @@ from .engine import ModelCatalog, build_engine
 from .formats import to_json, to_srt, to_txt, to_vtt
 from .jobs import STATUS_DONE, JobRunner
 
-ROOT = Path(__file__).resolve().parents[2]  # src/subtitle_lite/server.py -> 项目根
+ROOT = Path(__file__).resolve().parents[2]  # src/subtitle_flash/server.py -> 项目根
 STATIC_DIR = str(ROOT / "static")
 UPLOAD_DIR = str(ROOT / "data" / "uploads")
 
@@ -26,7 +26,7 @@ catalog = ModelCatalog()
 engine = build_engine(catalog)
 runner = JobRunner(engine)
 
-app = FastAPI(title="Subtitle-Lite", version=__version__)
+app = FastAPI(title="Subtitle-Flash", version=__version__)
 
 
 class TranscribeRequest(BaseModel):
@@ -166,7 +166,7 @@ def export(job_id: str, fmt: str = "srt") -> PlainTextResponse:
 @app.on_event("startup")
 def _warn_if_ffmpeg_missing() -> None:
     if not shutil.which("ffmpeg"):
-        print("[subtitle-lite] 警告：未找到 FFmpeg，MP3/MP4 导入将报错；WAV 仍可用。", file=sys.stderr)
+        print("[subtitle-flash] 警告：未找到 FFmpeg，MP3/MP4 导入将报错；WAV 仍可用。", file=sys.stderr)
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

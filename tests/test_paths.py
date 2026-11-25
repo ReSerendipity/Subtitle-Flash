@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from subtitle_lite import engine, server
+from subtitle_flash import engine, server
 
 
 def _project_root() -> Path:

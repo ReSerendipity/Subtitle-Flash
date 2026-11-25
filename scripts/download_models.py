@@ -18,7 +18,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from subtitle_lite.engine import ModelCatalog  # noqa: E402
+from subtitle_flash.engine import ModelCatalog  # noqa: E402
 
 
 def sha256_of(path: str) -> str:

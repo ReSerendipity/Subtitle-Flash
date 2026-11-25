@@ -18,7 +18,7 @@ import numpy as np
 
 from .formats import Word
 
-# src/subtitle_lite/engine.py -> src/subtitle_lite -> src -> 项目根
+# src/subtitle_flash/engine.py -> src/subtitle_flash -> src -> 项目根
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = str(ROOT / "config" / "models.json")
 

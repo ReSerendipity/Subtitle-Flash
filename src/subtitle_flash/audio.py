@@ -127,7 +127,7 @@ def decode_to_mono_16k(path: str) -> Tuple[np.ndarray, int]:
             sr = SAMPLE_RATE
     else:
         ffmpeg = _require_ffmpeg()
-        tmp_fd, tmp_path = tempfile.mkstemp(suffix=".wav", prefix="subtitle_lite_")
+        tmp_fd, tmp_path = tempfile.mkstemp(suffix=".wav", prefix="subtitle_flash_")
         os.close(tmp_fd)
         try:
             proc = subprocess.run(

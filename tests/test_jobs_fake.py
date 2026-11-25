@@ -4,8 +4,8 @@ import time
 
 import pytest
 
-from subtitle_lite.engine import FakeTranscriber, ModelCatalog, build_engine
-from subtitle_lite.jobs import (
+from subtitle_flash.engine import FakeTranscriber, ModelCatalog, build_engine
+from subtitle_flash.jobs import (
     STATUS_CANCELLED,
     STATUS_DONE,
     STATUS_ERROR,

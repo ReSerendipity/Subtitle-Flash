@@ -1,4 +1,4 @@
-# Subtitle-Lite
+# Subtitle-Flash
 
 本地中文/英文语音转字幕工作台。首版只使用两个 Qwen 官方模型：
 **Qwen3-ASR-0.6B**（语音识别）+ **Qwen3-ForcedAligner-0.6B**（词级时间戳）。
@@ -49,7 +49,7 @@ $env:HF_ENDPOINT="https://hf-mirror.com"   # 可选：HF 官方地址不可达�
 
 ```powershell
 $env:PYTHONPATH="src"
-.\.venv\Scripts\python.exe -m uvicorn subtitle_lite.server:app --host 127.0.0.1 --port 8765
+.\.venv\Scripts\python.exe -m uvicorn subtitle_flash.server:app --host 127.0.0.1 --port 8765
 ```
 
 浏览器打开 <http://127.0.0.1:8765/>。服务默认只监听 `127.0.0.1`。
@@ -58,7 +58,7 @@ $env:PYTHONPATH="src"
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q                    # 假引擎/格式/音频分支
-$env:SUBTITLE_LITE_REAL="1"; .\.venv\Scripts\python.exe -m pytest -q -m real   # 真实 Qwen
+$env:SUBTITLE_FLASH_REAL="1"; .\.venv\Scripts\python.exe -m pytest -q -m real   # 真实 Qwen
 ```
 
 ## 真实测试结果（本机 RTX 5070 Ti Laptop 12GB / torch 2.11.0+cu128 / bfloat16）
@@ -66,7 +66,7 @@ $env:SUBTITLE_LITE_REAL="1"; .\.venv\Scripts\python.exe -m pytest -q -m real   #
 | 用例 | 时长 | 文本命中 | 时间戳范围 | 峰值显存 |
 |---|---|---|---|---|
 | 中文 WAV | 11.40 s | “字幕精简版”等关键词全部命中 | 0.08–10.64 s | 3.52 GB |
-| 英文 WAV | 13.66 s | 关键词命中（“Subtitle Lite”被识别为“Subtitle Light”） | 0.08–12.96 s | 3.54 GB |
+| 英文 WAV | 13.66 s | 关键词命中（品牌词被识别为“Subtitle Light”） | 0.08–12.96 s | 3.54 GB |
 
 未覆盖边界：其他 28 种语言/方言、超过数小时的长音频、并发多任务。
 命令与原始输出见阶段报告 `phase-b.md`（项目外 orchestrator reports 目录）。

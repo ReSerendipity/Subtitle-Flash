@@ -4,7 +4,7 @@ import weakref
 
 import numpy as np
 
-from subtitle_lite.engine import ModelCatalog, QwenTranscriber
+from subtitle_flash.engine import ModelCatalog, QwenTranscriber
 
 
 class _DummyResult:
