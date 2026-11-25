@@ -4,8 +4,9 @@
 **Qwen3-ASR-0.6B**（语音识别）+ **Qwen3-ForcedAligner-0.6B**（词级时间戳）。
 不接入 SenseVoiceSmall，不使用 vLLM（Windows 原生走 Transformers 后端）。
 
-> 状态：源码与开发模式可验证；真实权重已在本机 RTX 5070 Ti Laptop 12GB 上完成中英文转写与
-> ForcedAligner 时间戳实测。详见 `docs/MODELS.md` 与阶段报告。
+> 状态：源码、真实权重与浏览器真实链路均在本机验证。中英文转写与 ForcedAligner 时间戳已在
+> RTX 5070 Ti Laptop 12GB 实测；Edge 真实页面已完成上传 → 转写 → 编辑 → 导出 SRT → 播放器闭环。
+> 详见 `docs/MODELS.md` 与阶段报告。
 
 ## 功能
 
@@ -60,6 +61,23 @@ $env:PYTHONPATH="src"
 .\.venv\Scripts\python.exe -m pytest -q                    # 假引擎/格式/音频分支
 $env:SUBTITLE_FLASH_REAL="1"; .\.venv\Scripts\python.exe -m pytest -q -m real   # 真实 Qwen
 ```
+
+### 浏览器验收（`scripts/browser_real.py`）
+
+```powershell
+$PY = "<装有 Playwright 的 Python>"                     # 复用本机已有解释器，不下载浏览器二进制
+
+# 准备阶段：仅验证 NOT_READY 语义与文件选择，禁止上传与创建任务
+& $PY scripts\browser_real.py --prepare-only --base-url http://127.0.0.1:8873
+
+# 真实阶段：服务已启动且 /api/config 为 READY
+& $PY scripts\browser_real.py --base-url http://127.0.0.1:8873 `
+  --input assets\samples\zh_16k.wav --output-dir results\browser-real-<YYYYMMDD-HHMMSS>
+```
+
+- 固定系统 Edge（Playwright `channel="msedge"`）、headless、viewport 1440×1000，只访问 `127.0.0.1`。
+- 真实阶段强制 `no_demo`，并逐项断言：页面 READY、上传、转写完成、段落渲染、编辑标记进入导出 SRT、播放器可播放。
+- 产物：阶段截图、`acceptance.json`（`ok=true`）、`metrics.json`、`network.json`、`console.log`、`pageerror.log`；`results/` 不入库。
 
 ## 真实测试结果（本机 RTX 5070 Ti Laptop 12GB / torch 2.11.0+cu128 / bfloat16）
 
