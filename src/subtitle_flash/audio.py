@@ -50,7 +50,29 @@ class AudioChunk:
 
 
 def find_ffmpeg() -> Optional[str]:
+    """FFmpeg 解析链：`SUBTITLE_FLASH_FFMPEG`（完整路径）→
+    `SUBTITLE_FLASH_FFMPEG_DIR`（安装包内 `runtime\\ffmpeg\\bin`）→ PATH。"""
+    explicit = os.environ.get("SUBTITLE_FLASH_FFMPEG")
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    ffmpeg_dir = os.environ.get("SUBTITLE_FLASH_FFMPEG_DIR")
+    if ffmpeg_dir:
+        name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+        candidate = os.path.join(ffmpeg_dir, name)
+        if os.path.isfile(candidate):
+            return candidate
     return shutil.which("ffmpeg")
+
+
+def find_ffprobe() -> Optional[str]:
+    """ffprobe 与 ffmpeg 同目录（安装包内二者一起分发）。"""
+    ffmpeg = find_ffmpeg()
+    if ffmpeg:
+        name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
+        candidate = os.path.join(os.path.dirname(os.path.abspath(ffmpeg)), name)
+        if os.path.isfile(candidate):
+            return candidate
+    return shutil.which("ffprobe")
 
 
 def _require_ffmpeg() -> str:
@@ -67,7 +89,7 @@ def probe(path: str) -> AudioInfo:
     ext = os.path.splitext(path)[1].lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise UnsupportedFormatError(f"不支持的格式：{ext or '(无扩展名)'}")
-    ffprobe = shutil.which("ffprobe") or (os.path.dirname(_require_ffmpeg()) + "/ffprobe")
+    ffprobe = find_ffprobe() or (os.path.dirname(_require_ffmpeg()) + "/ffprobe")
     if ffprobe and os.path.exists(ffprobe):
         proc = subprocess.run(
             [

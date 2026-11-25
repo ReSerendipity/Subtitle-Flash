@@ -44,6 +44,32 @@ def test_server_static_and_upload_dirs_under_project_root():
     assert Path(server.STATIC_DIR, "index.html").is_file()
 
 
+def test_models_root_env_override(monkeypatch, tmp_path):
+    """安装态：桌面壳用 SUBTITLE_FLASH_MODELS_DIR 把权重指到 %LOCALAPPDATA%。"""
+    monkeypatch.setenv("SUBTITLE_FLASH_MODELS_DIR", str(tmp_path))
+    assert Path(engine.models_root()) == tmp_path
+    catalog = engine.ModelCatalog()
+    assert Path(catalog.local_path("asr")) == tmp_path / "Qwen3-ASR-0.6B"
+    assert Path(catalog.local_path("aligner")) == tmp_path / "Qwen3-ForcedAligner-0.6B"
+    assert catalog.weight_present("asr") is False
+
+
+def test_data_root_env_override(monkeypatch, tmp_path):
+    """安装态：上传/输出数据必须落 %LOCALAPPDATA%，不得写安装目录。"""
+    monkeypatch.setenv("SUBTITLE_FLASH_DATA_DIR", str(tmp_path))
+    assert Path(server.data_root()) == tmp_path
+
+
+def test_config_exposes_install_dirs_and_missing_weights():
+    from fastapi.testclient import TestClient
+
+    data = TestClient(server.app).get("/api/config").json()
+    for key in ("ready", "missing_weights", "models_dir", "data_dir", "ffmpeg_available"):
+        assert key in data, key
+    assert Path(data["models_dir"]) == Path(engine.models_root())
+    assert isinstance(data["missing_weights"], list)
+
+
 def test_download_script_root_matches_project_root():
     script = _project_root() / "scripts" / "download_models.py"
     assert script.is_file()

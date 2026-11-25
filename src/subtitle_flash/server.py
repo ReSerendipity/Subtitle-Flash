@@ -15,14 +15,24 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__
-from .audio import SUPPORTED_EXTENSIONS, FfmpegMissingError, UnsupportedFormatError
-from .engine import ModelCatalog, build_engine
+from .audio import SUPPORTED_EXTENSIONS, FfmpegMissingError, UnsupportedFormatError, find_ffmpeg
+from .engine import ModelCatalog, build_engine, models_root
 from .formats import to_json, to_srt, to_txt, to_vtt
 from .jobs import STATUS_DONE, JobRunner
 
 ROOT = Path(__file__).resolve().parents[2]  # src/subtitle_flash/server.py -> 项目根
 STATIC_DIR = str(ROOT / "static")
-UPLOAD_DIR = str(ROOT / "data" / "uploads")
+
+
+def data_root() -> Path:
+    """用户数据根：开发态 `<仓库>/data`，安装态由桌面壳注入
+    `SUBTITLE_FLASH_DATA_DIR=%LOCALAPPDATA%\\Subtitle-Flash\\data`。"""
+    override = os.environ.get("SUBTITLE_FLASH_DATA_DIR")
+    return Path(override) if override else ROOT / "data"
+
+
+DATA_DIR = data_root()
+UPLOAD_DIR = str(DATA_DIR / "uploads")
 
 EXPORT_MEDIA_TYPES = {
     "srt": "application/x-subrip; charset=utf-8",
@@ -91,7 +101,8 @@ def get_config() -> dict:
             engine_status = engine.status()
         except Exception:
             pass
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_ffmpeg()
+    missing = catalog.missing_model_names()
     models = []
     for key, rec in catalog.models.items():
         models.append(
@@ -114,6 +125,10 @@ def get_config() -> dict:
         "engine": engine.name if hasattr(engine, "name") else catalog.engine,
         "engine_state": engine_status.get("state"),
         "engine_error": engine_status.get("error"),
+        "ready": catalog.ready(),
+        "missing_weights": missing,
+        "models_dir": str(models_root()),
+        "data_dir": str(data_root()),
         "ffmpeg": ffmpeg,
         "ffmpeg_available": bool(ffmpeg),
         "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
@@ -207,7 +222,7 @@ def export(job_id: str, fmt: str = "srt") -> Response:
 
 @app.on_event("startup")
 def _warn_if_ffmpeg_missing() -> None:
-    if not shutil.which("ffmpeg"):
+    if not find_ffmpeg():
         print("[subtitle-flash] 警告：未找到 FFmpeg，MP3/MP4 导入将报错；WAV 仍可用。", file=sys.stderr)
 
 

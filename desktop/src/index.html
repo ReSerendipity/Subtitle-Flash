@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Subtitle-Flash 正在启动</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b1114;
+    --card: #12191f;
+    --line: #24313a;
+    --text: #e6edf3;
+    --muted: #93a4b1;
+    --accent: #3fb950;
+    --blue: #58a6ff;
+    --warn: #d29922;
+    --err: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    background: radial-gradient(1100px 650px at 18% 0%, #14232a 0%, var(--bg) 58%);
+    color: var(--text);
+  }
+  .card {
+    width: min(600px, 92vw); padding: 34px 34px 26px;
+    background: linear-gradient(180deg, rgba(26,38,45,.92), rgba(16,24,29,.96));
+    border: 1px solid var(--line); border-radius: 18px;
+    box-shadow: 0 24px 80px rgba(0,0,0,.45);
+  }
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .mark {
+    width: 54px; height: 54px; border-radius: 14px; display: grid; place-items: center;
+    font-weight: 800; letter-spacing: .04em; font-size: 20px;
+    background: linear-gradient(135deg, #2dd4a7, #3f7cf5); color: #fff;
+  }
+  h1 { margin: 0; font-size: 21px; letter-spacing: .01em; }
+  .brand p { margin: 3px 0 0; color: var(--muted); font-size: 13px; }
+  .status { margin-top: 28px; display: flex; align-items: flex-start; gap: 12px; }
+  .spinner {
+    width: 18px; height: 18px; margin-top: 3px; flex: none;
+    border-radius: 50%;
+    border: 2px solid rgba(63,185,80,.25); border-top-color: var(--accent);
+    animation: spin .9s linear infinite;
+  }
+  .spinner.ok { border-color: rgba(63,185,80,.25); border-top-color: var(--accent); animation-duration: 1.5s; }
+  .spinner[hidden] { display: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #statusText { margin: 0; font-size: 15px; line-height: 1.55; }
+  #errorText { margin: 8px 0 0; color: var(--err); font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
+  .actions { margin-top: 18px; display: flex; gap: 10px; }
+  .actions[hidden] { display: none; }
+  button {
+    border: 0; border-radius: 10px; padding: 10px 16px; font-size: 13px; cursor: pointer;
+    background: #238636; color: #fff;
+  }
+  button.secondary { background: #1b2a33; color: var(--text); border: 1px solid var(--line); }
+  button:disabled { opacity: .6; cursor: default; }
+  dl.meta { margin: 26px 0 0; padding-top: 18px; border-top: 1px solid var(--line); font-size: 12px; }
+  dl.meta > div { display: flex; gap: 12px; margin-top: 8px; }
+  dt { flex: none; width: 72px; color: var(--muted); }
+  dd { margin: 0; word-break: break-all; color: #c9d6e2; }
+  .hint { margin: 22px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <span class="mark">SF</span>
+      <div>
+        <h1>Subtitle-Flash</h1>
+        <p>本地中文/英文语音转字幕 · 音视频不出本机</p>
+      </div>
+    </div>
+
+    <div class="status">
+      <div class="spinner" id="spinner"></div>
+      <div>
+        <p id="statusText">正在启动本地服务…</p>
+        <p id="errorText" hidden></p>
+      </div>
+    </div>
+
+    <div class="actions" id="actions" hidden>
+      <button id="retry">重试启动</button>
+      <button id="openModels" class="secondary">打开模型目录</button>
+    </div>
+
+    <dl class="meta">
+      <div><dt>版本</dt><dd id="version">—</dd></div>
+      <div><dt>模型目录</dt><dd id="models">—</dd></div>
+      <div><dt>FFmpeg</dt><dd id="ffmpeg">—</dd></div>
+    </dl>
+
+    <p class="hint" id="hint">
+      首次启动会加载本地 Python 运行时，通常数秒。缺少模型权重时仍可打开工作台，
+      页面顶部会显示 <b>NOT_READY</b> 与权重放置目录；服务就绪后自动进入工作台。
+    </p>
+  </main>
+
+  <script src="desktop-bridge.js"></script>
+  <script>
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const bridge = window.__SUBTITLE_FLASH_DESKTOP__;
+
+    function render(snap) {
+      if (!snap) return;
+      if (snap.message) $("statusText").textContent = snap.message;
+      if (snap.error) {
+        $("errorText").textContent = snap.error;
+        $("errorText").hidden = false;
+        $("actions").hidden = false;
+        $("spinner").hidden = true;
+        $("spinner").classList.remove("ok");
+      } else {
+        $("errorText").hidden = true;
+        $("actions").hidden = true;
+        $("spinner").hidden = false;
+      }
+      if (snap.ready) $("spinner").classList.add("ok");
+      if (snap.missing_weights && snap.missing_weights.length) {
+        $("models").title = "缺少：" + snap.missing_weights.join("、");
+      }
+    }
+
+    async function boot() {
+      if (!bridge || !bridge.isTauri) {
+        $("statusText").textContent = "请通过 Subtitle-Flash 桌面应用启动";
+        $("spinner").hidden = true;
+        return;
+      }
+
+      try {
+        const info = await bridge.invoke("get_app_info");
+        $("version").textContent = "v" + info.version;
+        $("models").textContent = info.models_dir;
+        $("models").title = info.models_dir;
+        $("ffmpeg").textContent = info.ffmpeg;
+        $("ffmpeg").title = info.ffmpeg;
+        if (info.python_mode === "path") {
+          $("statusText").textContent = "正在启动本地服务（PATH 解释器，仅开发态）…";
+        }
+      } catch (err) {
+        console.warn("get_app_info 失败", err);
+      }
+
+      await bridge.listen("startup-status", (event) => render(event.payload));
+      try {
+        render(await bridge.invoke("get_startup_status"));
+      } catch (err) {
+        console.warn("get_startup_status 失败", err);
+      }
+
+      $("retry").addEventListener("click", async () => {
+        $("retry").disabled = true;
+        try {
+          await bridge.invoke("retry_start");
+        } catch (err) {
+          $("errorText").textContent = "重试失败：" + err;
+          $("errorText").hidden = false;
+        } finally {
+          $("retry").disabled = false;
+        }
+      });
+
+      $("openModels").addEventListener("click", async () => {
+        try {
+          await bridge.invoke("open_models_dir");
+        } catch (err) {
+          $("errorText").textContent = "打开目录失败：" + err;
+          $("errorText").hidden = false;
+        }
+      });
+    }
+
+    boot();
+  </script>
+</body>
+</html>

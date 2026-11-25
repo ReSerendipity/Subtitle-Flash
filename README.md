@@ -57,6 +57,24 @@ $env:PYTHONPATH="src"
 
 浏览器打开 <http://127.0.0.1:8765/>。服务默认只监听 `127.0.0.1`。
 
+## 桌面版（Windows x64，Tauri + NSIS）
+
+- 安装器：`Subtitle-Flash-Setup-v<version>.exe`，与 `Subtitle-Flash-Data.7z.001..NNN`
+  放在同一目录后运行（当前用户安装，无需管理员）。
+- 安装位置：`%LOCALAPPDATA%\Programs\Subtitle-Flash`；模型权重放
+  `%LOCALAPPDATA%\Subtitle-Flash\models\Qwen3-*\model.safetensors`（见 `docs/MODELS.md`）。
+- 上传与日志：`%LOCALAPPDATA%\Subtitle-Flash\{data,logs}`，不写安装目录。
+- 无权重可启动，页面显示 `NOT_READY`；随包 FFmpeg 支持 MP3/MP4。
+- 发版契约（端口/健康端点/staging/安装/卸载）见 `docs/RELEASE_PROFILE.md`。
+
+```powershell
+# 构建（D 盘构建根，含 cargo 门禁与隔离冒烟）
+.\scripts\build_desktop_bundle.ps1
+# 静默安装 / 卸载
+Start-Process .\dist\Subtitle-Flash-Setup-v0.1.0.exe -ArgumentList '/S' -Wait
+Start-Process "$env:LOCALAPPDATA\Programs\Subtitle-Flash\uninstall.exe" -ArgumentList '/S' -Wait
+```
+
 ## 测试
 
 ```powershell

@@ -111,8 +111,16 @@ function renderConfig(cfg) {
   fb.textContent = cfg.ffmpeg_available ? 'FFmpeg OK' : 'FFmpeg MISSING';
   fb.className = 'badge ' + (cfg.ffmpeg_available ? 'READY' : 'NOT_READY');
   const esc = escapeHtml;
+  const missing = Array.isArray(cfg.missing_weights) ? cfg.missing_weights : [];
   $('configBox').innerHTML =
     '引擎：<code>' + esc(cfg.engine) + '</code><br>' +
+    '模型目录：<code>' + esc(cfg.models_dir || '—') + '</code><br>' +
+    '数据目录：<code>' + esc(cfg.data_dir || '—') + '</code><br>' +
+    'FFmpeg：<code>' + esc(cfg.ffmpeg || '未找到（MP3/MP4 导入不可用）') + '</code><br>' +
+    (missing.length
+      ? '⚠️ 缺少权重：' + esc(missing.join('、')) +
+        '；把 <code>model.safetensors</code> 放到模型目录下的同名子目录（见 <code>docs/MODELS.md</code>）<br>'
+      : '') +
     '支持格式：<code>' + esc(cfg.supported_extensions.join(' ')) + '</code><br>' +
     cfg.models.map(m =>
       (m.present ? '✅ ' : '❌ ') + esc(m.name) +

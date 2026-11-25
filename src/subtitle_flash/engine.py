@@ -22,6 +22,15 @@ from .formats import Word
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = os.environ.get("SUBTITLE_FLASH_CONFIG", str(ROOT / "config" / "models.json"))
 
+
+def models_root() -> Path:
+    """权重根目录：开发态 `<仓库>/models`，安装态由桌面壳注入
+    `SUBTITLE_FLASH_MODELS_DIR=%LOCALAPPDATA%\\Subtitle-Flash\\models`。"""
+    override = os.environ.get("SUBTITLE_FLASH_MODELS_DIR")
+    if override:
+        return Path(override)
+    return Path(ROOT) / "models"
+
 LANGUAGE_NAMES = {
     "auto": None,
     "zh": "Chinese",
@@ -65,7 +74,12 @@ class ModelCatalog:
             self.models[key] = ModelRecord(key=key, **item)
 
     def local_path(self, key: str) -> str:
-        return os.path.normpath(os.path.join(ROOT, self.models[key].local_dir))
+        rec = self.models[key]
+        configured = Path(rec.local_dir)
+        if configured.is_absolute():
+            return os.path.normpath(str(configured))
+        # 相对布局统一解析到 models_root 下：models/Qwen3-ASR-0.6B -> <models_root>/Qwen3-ASR-0.6B
+        return os.path.normpath(str(models_root() / configured.name))
 
     def weight_present(self, key: str) -> bool:
         rec = self.models[key]
@@ -74,6 +88,10 @@ class ModelCatalog:
 
     def ready(self) -> bool:
         return all(self.weight_present(k) for k in self.models)
+
+    def missing_model_names(self) -> List[str]:
+        """缺失权重的模型名（供 /api/config 与桌面壳提示）。"""
+        return [self.models[k].name for k in self.models if not self.weight_present(k)]
 
 
 class Transcriber(Protocol):

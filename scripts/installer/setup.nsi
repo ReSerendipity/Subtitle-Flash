@@ -1,0 +1,229 @@
+﻿; Subtitle-Flash 桌面版 NSIS 当前用户安装器（多分卷数据版）
+; 编译：makensis /DAPP_VERSION=... /DSRC_DIR=... /DSRC_DATA_DIR=... /DSRC_SHELL=... /DSRC_7ZA=... /DAPP_ICON=... /DAPP_SIZE_KB=... setup.nsi
+; 必须用 UTF-8 BOM 保存（含中文 DetailPrint / MessageBox）。
+Unicode true
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+
+!define APP_NAME "Subtitle-Flash"
+!define APP_DISPLAY_NAME "Subtitle-Flash 字幕工作台"
+!define APP_EXE "Subtitle-Flash.exe"
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Subtitle-Flash"
+!define APP_REG_KEY "Software\Subtitle-Flash"
+!define USER_DATA_DIR "$LOCALAPPDATA\Subtitle-Flash"
+!define DATA_PREFIX "Subtitle-Flash-Data.7z"
+
+!ifndef APP_VERSION
+  !define APP_VERSION "0.1.0"
+!endif
+!ifndef OUT_DIR
+  !define OUT_DIR "."
+!endif
+!ifndef SRC_DIR
+  !define SRC_DIR "..\..\dist\desktop-staging"
+!endif
+!ifndef SRC_DATA_DIR
+  !error "缺少 -DSRC_DATA_DIR=<数据分卷所在目录>"
+!endif
+!ifndef SRC_SHELL
+  !error "缺少 -DSRC_SHELL=<Subtitle-Flash.exe 路径>"
+!endif
+!ifndef SRC_7ZA
+  !define SRC_7ZA "7za.exe"
+!endif
+!ifndef APP_ICON
+  !define APP_ICON "..\..\desktop\src-tauri\icons\icon.ico"
+!endif
+!ifndef APP_SIZE_KB
+  !define APP_SIZE_KB "6000000"
+!endif
+
+Name "${APP_DISPLAY_NAME}"
+OutFile "${OUT_DIR}\${APP_NAME}-Setup-v${APP_VERSION}.exe"
+InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
+InstallDirRegKey HKCU "${APP_REG_KEY}" "InstallDir"
+RequestExecutionLevel user
+SetCompressor lzma
+CRCCheck on
+BrandingText "${APP_NAME}"
+
+Var StartMenuFolder
+Var TOOLSDIR
+Var KEEP_DATA
+
+; ---------- 终止运行中的壳与 Python 子进程 ----------
+!macro KillRunning
+  DetailPrint "检测到 ${APP_NAME} 可能正在运行，正在终止..."
+  nsExec::ExecToLog 'taskkill /f /im ${APP_EXE} /T'
+  Pop $0
+  Sleep 1500
+!macroend
+
+; ---------- MUI 页面 ----------
+!define MUI_ABORTWARNING
+!define MUI_ICON "${APP_ICON}"
+!define MUI_UNICON "${APP_ICON}"
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "${SRC_DIR}\app\LICENSE"
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_STARTMENU "Application" $StartMenuFolder
+!insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN_TEXT "立即运行 ${APP_DISPLAY_NAME}"
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "SimpChinese"
+
+; ---------- 安装 ----------
+Section "${APP_DISPLAY_NAME}" SEC_APP
+  StrCpy $TOOLSDIR "$TEMP\subtitle-flash-installer"
+  RMDir /r "$TOOLSDIR"
+  CreateDirectory "$TOOLSDIR"
+
+  !insertmacro KillRunning
+
+  SetOutPath "$TOOLSDIR"
+  File /oname=7za.exe "${SRC_7ZA}"
+
+  ; 数据分卷与 Setup 同目录分发（多分卷无法安全内嵌进单 exe）
+  ${IfNot} ${FileExists} "$EXEDIR\${DATA_PREFIX}.001"
+    ${IfNot} ${Silent}
+      MessageBox MB_ICONSTOP "缺少数据卷 ${DATA_PREFIX}.001。$\r$\n请将 ${APP_NAME}-Data.7z.001..NNN 与安装程序放在同一目录后重试。"
+    ${EndIf}
+    Abort
+  ${EndIf}
+
+  CreateDirectory "$INSTDIR"
+  DetailPrint "正在复制并解压应用、运行时与 FFmpeg（视磁盘速度约需 2-6 分钟）..."
+  CopyFiles "$EXEDIR\${DATA_PREFIX}.*" "$INSTDIR"
+  ${IfNot} ${FileExists} "$INSTDIR\${DATA_PREFIX}.001"
+    ${IfNot} ${Silent}
+      MessageBox MB_ICONSTOP "数据卷复制失败，请检查磁盘空间与文件完整性（SHA256SUMS）。"
+    ${EndIf}
+    Abort
+  ${EndIf}
+
+  ExecWait '"$TOOLSDIR\7za.exe" x "$INSTDIR\${DATA_PREFIX}.001" -o"$INSTDIR" -y -bso0 -bsp0' $0
+  Delete "$INSTDIR\${DATA_PREFIX}.001"
+  Delete "$INSTDIR\${DATA_PREFIX}.002"
+  Delete "$INSTDIR\${DATA_PREFIX}.003"
+  Delete "$INSTDIR\${DATA_PREFIX}.004"
+  Delete "$INSTDIR\${DATA_PREFIX}.005"
+  Delete "$INSTDIR\${DATA_PREFIX}.006"
+  Delete "$INSTDIR\${DATA_PREFIX}.007"
+  Delete "$INSTDIR\${DATA_PREFIX}.008"
+  Delete "$INSTDIR\${DATA_PREFIX}.009"
+  Delete "$INSTDIR\${DATA_PREFIX}.010"
+  Delete "$INSTDIR\${DATA_PREFIX}.011"
+  Delete "$INSTDIR\${DATA_PREFIX}.012"
+  Delete "$TOOLSDIR\7za.exe"
+  ${If} $0 != 0
+    ${IfNot} ${Silent}
+      MessageBox MB_ICONSTOP "数据解压失败（7z 错误码 $0）。请检查磁盘空间与数据卷完整性（SHA256SUMS）。"
+    ${EndIf}
+    Abort
+  ${EndIf}
+
+  ; 壳 exe（数据卷只含 app/，不含壳）
+  SetOutPath "$INSTDIR"
+  File /oname=${APP_EXE} "${SRC_SHELL}"
+  ${IfNot} ${FileExists} "$INSTDIR\${APP_EXE}"
+    ${IfNot} ${Silent}
+      MessageBox MB_ICONSTOP "安装异常：未找到 ${APP_EXE}。"
+    ${EndIf}
+    Abort
+  ${EndIf}
+  ${IfNot} ${FileExists} "$INSTDIR\app\runtime\python.exe"
+    ${IfNot} ${Silent}
+      MessageBox MB_ICONSTOP "安装异常：运行时 app\runtime\python.exe 缺失。"
+    ${EndIf}
+    Abort
+  ${EndIf}
+
+  ; 用户数据目录（模型/数据/日志）安装期创建，覆盖安装保留
+  CreateDirectory "${USER_DATA_DIR}"
+  CreateDirectory "${USER_DATA_DIR}\models"
+  CreateDirectory "${USER_DATA_DIR}\data"
+  CreateDirectory "${USER_DATA_DIR}\data\uploads"
+  CreateDirectory "${USER_DATA_DIR}\logs"
+
+  ; 快捷方式（桌面 + 开始菜单）
+  !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
+    CreateDirectory "$SMPROGRAMS\$StartMenuFolder"
+    CreateShortcut "$SMPROGRAMS\$StartMenuFolder\${APP_DISPLAY_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+  !insertmacro MUI_STARTMENU_WRITE_END
+  CreateShortcut "$DESKTOP\${APP_DISPLAY_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+
+  ; HKCU 注册
+  WriteRegStr HKCU "${APP_REG_KEY}" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_DISPLAY_NAME}"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
+  WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "ReSerendipity"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE}"
+  WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+  WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
+  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" ${APP_SIZE_KB}
+
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+  RMDir /r "$TOOLSDIR"
+SectionEnd
+
+; ---------- 版本信息 ----------
+VIProductVersion "${APP_VERSION}.0"
+VIAddVersionKey "ProductName" "${APP_DISPLAY_NAME}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey "FileDescription" "${APP_DISPLAY_NAME} 安装程序"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "CompanyName" "ReSerendipity"
+VIAddVersionKey "LegalCopyright" "Copyright (C) 2026 ReSerendipity"
+
+; ---------- 卸载 ----------
+Section "Uninstall"
+  !insertmacro KillRunning
+
+  Delete "$DESKTOP\${APP_DISPLAY_NAME}.lnk"
+  !insertmacro MUI_STARTMENU_GETFOLDER Application $StartMenuFolder
+  Delete "$SMPROGRAMS\$StartMenuFolder\${APP_DISPLAY_NAME}.lnk"
+  RMDir "$SMPROGRAMS\$StartMenuFolder"
+
+  DeleteRegKey HKCU "${APP_REG_KEY}"
+  DeleteRegKey HKCU "${UNINST_KEY}"
+
+  ; 保留用户数据：静默卸载默认保留（/SD IDYES），交互卸载默认答「是」
+  StrCpy $KEEP_DATA "1"
+  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON1 \
+    "是否保留用户数据（模型权重、上传数据与日志）？$\r$\n选择「是」保留，选择「否」一并删除 ${USER_DATA_DIR}。" \
+    /SD IDYES IDYES subtitle_flash_keep_data
+  StrCpy $KEEP_DATA "0"
+  subtitle_flash_keep_data:
+
+  ; 只删程序：app/ 代码与 runtime、壳 exe、卸载器
+  RMDir /r "$INSTDIR\app"
+  Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir /r "$INSTDIR"
+  StrCpy $R0 0
+  ${DoWhile} ${FileExists} "$INSTDIR\${APP_EXE}"
+    IntOp $R0 $R0 + 1
+    ${If} $R0 >= 15
+      ${Break}
+    ${EndIf}
+    Sleep 1000
+    Delete "$INSTDIR\${APP_EXE}"
+  ${Loop}
+
+  ${If} $KEEP_DATA == "0"
+    DetailPrint "按用户选择删除用户数据：${USER_DATA_DIR}"
+    RMDir /r "${USER_DATA_DIR}"
+  ${Else}
+    DetailPrint "已保留用户数据：${USER_DATA_DIR}"
+  ${EndIf}
+
+  ; 兜底：卸载器退出后延迟清理仍被句柄占用的安装目录
+  nsExec::Exec 'cmd /c ping -n 4 127.0.0.1 >nul & rd /s /q "$INSTDIR"'
+  Pop $0
+SectionEnd

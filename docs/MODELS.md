@@ -3,6 +3,28 @@
 Subtitle-Flash 首版只使用两个 Qwen 官方模型。**权重不入库、不随安装包分发**，
 由用户按 README 说明自行下载到 `models/`（已在 `.gitignore` 中排除）。
 
+## 安装版放置位置（%LOCALAPPDATA%）
+
+桌面壳把权重根固定指向 `%LOCALAPPDATA%\Subtitle-Flash\models`（可用环境变量
+`SUBTITLE_FLASH_MODELS_DIR` 覆盖），**不要放进安装目录**：
+
+```
+%LOCALAPPDATA%\Subtitle-Flash\models\
+├─ Qwen3-ASR-0.6B\model.safetensors
+└─ Qwen3-ForcedAligner-0.6B\model.safetensors
+```
+
+用随包脚本下载（在安装目录执行）：
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Subtitle-Flash\app\runtime\python.exe" `
+  "$env:LOCALAPPDATA\Programs\Subtitle-Flash\app\scripts\download_models.py" `
+  --models-dir "$env:LOCALAPPDATA\Subtitle-Flash\models"
+```
+
+也可手动从 Hugging Face / ModelScope 下载同名 `model.safetensors`，按上表校验字节数与 SHA256。
+页面顶部 `NOT_READY` 横幅与「打开模型目录」按钮显示的就是该目录。
+
 ## 1. Qwen3-ASR-0.6B（语音识别）
 
 | 项目 | 值 |
