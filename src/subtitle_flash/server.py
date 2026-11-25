@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -21,6 +23,41 @@ from .jobs import STATUS_DONE, JobRunner
 ROOT = Path(__file__).resolve().parents[2]  # src/subtitle_flash/server.py -> 项目根
 STATIC_DIR = str(ROOT / "static")
 UPLOAD_DIR = str(ROOT / "data" / "uploads")
+
+EXPORT_MEDIA_TYPES = {
+    "srt": "application/x-subrip; charset=utf-8",
+    "vtt": "text/vtt; charset=utf-8",
+    "txt": "text/plain; charset=utf-8",
+    "json": "application/json",
+}
+_BAD_FILENAME_CHARS = re.compile(r'[\x00-\x1f<>:"/\\|?*]+')
+_WINDOWS_RESERVED = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def export_filename(source: str, fmt: str) -> str:
+    """下载名 = 源文件主名 + 格式后缀；去掉路径与非法字符，保留中文原名。"""
+    stem = os.path.splitext(os.path.basename(source or ""))[0]
+    stem = _BAD_FILENAME_CHARS.sub("_", stem).strip(" .")
+    if not stem:
+        stem = "subtitle"
+    if stem.upper() in _WINDOWS_RESERVED:
+        stem = f"subtitle-{stem}"
+    return f"{stem}.{fmt}"
+
+
+def attachment_header(filename: str) -> str:
+    """RFC 5987：ASCII 回退名 + UTF-8 百分号编码，中文文件名在各浏览器均保留。"""
+    stem, ext = os.path.splitext(filename)
+    ascii_stem = re.sub(
+        r"[^A-Za-z0-9._-]+", "_", stem.encode("ascii", "ignore").decode()
+    ).strip(" ._")
+    fallback = f"{ascii_stem or 'subtitle'}{ext}"
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
+
 
 catalog = ModelCatalog()
 engine = build_engine(catalog)
@@ -134,33 +171,38 @@ def edit_segments(job_id: str, edits: List[dict]) -> dict:
 
 
 @app.get("/api/jobs/{job_id}/export")
-def export(job_id: str, fmt: str = "srt") -> PlainTextResponse:
+def export(job_id: str, fmt: str = "srt") -> Response:
     job = runner.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="任务不存在")
     if job.status != STATUS_DONE:
         raise HTTPException(status_code=409, detail="任务尚未完成，无法导出")
     fmt = fmt.lower()
-    if fmt == "srt":
-        body, media = to_srt(job.segments), "application/x-subrip"
-    elif fmt == "vtt":
-        body, media = to_vtt(job.segments), "text/vtt"
-    elif fmt == "txt":
-        body, media = to_txt(job.segments), "text/plain"
-    elif fmt == "json":
-        body, media = (
-            to_json(
-                job.segments,
-                source=os.path.basename(job.source),
-                language=job.detected_language or job.language,
-                engine=job.engine_name,
-                extra={"duration": job.duration, "word_count": len(job.words)},
-            ),
-            "application/json",
-        )
-    else:
+    if fmt not in EXPORT_MEDIA_TYPES:
         raise HTTPException(status_code=400, detail="fmt 必须是 srt/vtt/txt/json")
-    return PlainTextResponse(content=body, media_type=media)
+    if fmt == "srt":
+        body = to_srt(job.segments)
+    elif fmt == "vtt":
+        body = to_vtt(job.segments)
+    elif fmt == "txt":
+        body = to_txt(job.segments)
+    else:
+        body = to_json(
+            job.segments,
+            source=os.path.basename(job.source),
+            language=job.detected_language or job.language,
+            engine=job.engine_name,
+            extra={"duration": job.duration, "word_count": len(job.words)},
+        )
+    filename = export_filename(job.source, fmt)
+    return Response(
+        content=body,
+        media_type=EXPORT_MEDIA_TYPES[fmt],
+        headers={
+            "Content-Disposition": attachment_header(filename),
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.on_event("startup")

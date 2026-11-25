@@ -1,7 +1,7 @@
 """Subtitle-Flash 浏览器真实链路验收脚本。
 
-阶段 A（--prepare-only）只验证 NOT_READY 页面语义与文件选择，不触发上传/任务；
-真实阶段通过页面转写、编辑 segment、导出 SRT 并校验文件内容与播放器。
+阶段 A（--prepare-only）只验证 NOT_READY 页面语义、语言下拉（auto/zh/en）与文件选择，
+不触发上传/任务；真实阶段按 --language 转写、编辑 segment、导出 SRT 并校验文件名与内容。
 """
 
 from __future__ import annotations
@@ -20,7 +20,20 @@ PROJECT = "Subtitle-Flash"
 DEFAULT_PORT = 8873
 VIEWPORT = {"width": 1440, "height": 1000}
 CJK = re.compile(r"[\u4e00-\u9fff]")
+LATIN = re.compile(r"[A-Za-z]")
 SRT_TIME = re.compile(r"\d{2}:\d{2}:\d{2},\d{3} --> \d{2}:\d{2}:\d{2},\d{3}")
+SUPPORTED_INPUT_SUFFIXES = {".wav", ".mp3", ".mp4", ".m4a", ".mkv", ".mov", ".webm"}
+LANGUAGE_CHOICES = ("auto", "zh", "en")
+
+
+def text_matches_language(text: str, language: str) -> bool:
+    if not (text or "").strip():
+        return False
+    if language == "zh":
+        return bool(CJK.search(text))
+    if language == "en":
+        return bool(LATIN.search(text))
+    return True
 
 
 def now_iso() -> str:
@@ -41,6 +54,12 @@ def parse_args(argv=None):
     )
     parser.add_argument("--base-url", default=f"http://127.0.0.1:{DEFAULT_PORT}")
     parser.add_argument("--input", default="assets/samples/zh_16k.wav")
+    parser.add_argument(
+        "--language",
+        choices=LANGUAGE_CHOICES,
+        default="zh",
+        help="转写语言；准备阶段只校验下拉选项与选中值（英文样例用 --input assets/samples/en_16k.wav --language en）",
+    )
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--timeout", type=float, default=900.0, help="秒；默认 900")
     parser.add_argument(
@@ -89,6 +108,13 @@ def main(argv=None) -> int:
     if not input_path.is_file():
         print(f"[blocked] 样本不存在：{input_path}", file=sys.stderr)
         return 2
+    if input_path.suffix.lower() not in SUPPORTED_INPUT_SUFFIXES:
+        print(
+            f"[blocked] 不支持的输入格式：{input_path.suffix or '(无扩展名)'}；"
+            f"支持 {', '.join(sorted(SUPPORTED_INPUT_SUFFIXES))}",
+            file=sys.stderr,
+        )
+        return 2
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     prefix = "browser-prep" if args.prepare_only else "browser-real"
@@ -112,6 +138,8 @@ def main(argv=None) -> int:
         "weights_present_in_real": False,
         "ffmpeg_available": False,
         "file_selected": False,
+        "language_options_present": False,
+        "language_selected": False,
         "transcribe_disabled_in_not_ready": False,
         "no_upload_or_job": False,
         "no_third_party_requests": False,
@@ -119,8 +147,10 @@ def main(argv=None) -> int:
         "job_done": False,
         "segments_rendered": False,
         "segments_chinese": False,
+        "segments_language_match": False,
         "edit_applied": False,
         "srt_downloaded": False,
+        "srt_filename_ok": False,
         "srt_content_valid": False,
         "player_ready": False,
         "no_demo": False,
@@ -207,6 +237,16 @@ def main(argv=None) -> int:
         checks["no_demo"] = "DEMO" not in badge_text + config_text
         checks["notready_badge"] = "NOT_READY" in badge_text
 
+        lang_options = page.evaluate(
+            "(() => Array.from(document.getElementById('langSelect').options).map(o => o.value))()"
+        )
+        checks["language_options_present"] = sorted(lang_options) == sorted(LANGUAGE_CHOICES)
+        page.select_option("#langSelect", args.language)
+        selected_language = page.evaluate("document.getElementById('langSelect').value")
+        checks["language_selected"] = selected_language == args.language
+        if not checks["language_options_present"]:
+            error_msg = error_msg or f"语言下拉选项不完整：{lang_options}"
+
         if args.prepare_only:
             shot("01-notready.png")
         else:
@@ -226,7 +266,7 @@ def main(argv=None) -> int:
                      and ("/api/upload" in n["url"] or "/api/jobs" in n["url"])]
             checks["no_upload_or_job"] = not posts and not page.locator("#errorBox").inner_text().strip()
         else:
-            page.select_option("#langSelect", "zh")
+            page.select_option("#langSelect", args.language)
             page.click("#transcribeBtn")
             page.wait_for_function(
                 "(() => { const b = document.querySelector('#segmentsBox table tbody');"
@@ -244,6 +284,7 @@ def main(argv=None) -> int:
                 " return i ? i.value : ''; })()"
             )
             checks["segments_chinese"] = bool(CJK.search(first_text or ""))
+            checks["segments_language_match"] = text_matches_language(first_text or "", args.language)
             shot("02-segments.png")
 
             page.wait_for_function(
@@ -265,17 +306,24 @@ def main(argv=None) -> int:
             with page.expect_download(timeout=60_000) as download_info:
                 page.click("button[data-export=srt]")
             download = download_info.value
-            target = out_dir / (download.suggested_filename or "export.srt")
+            suggested = download.suggested_filename or ""
+            target = out_dir / (suggested or "export.srt")
             download.save_as(str(target))
             text = target.read_text(encoding="utf-8", errors="replace")
             srt = validate_srt(text, marker)
             checks["srt_downloaded"] = target.stat().st_size > 0
+            checks["srt_filename_ok"] = (
+                suggested.lower().endswith(".srt") and Path(suggested).stem == input_path.stem
+            )
             checks["srt_content_valid"] = srt["ok"]
-            artifacts = {"file": target.name, "bytes": target.stat().st_size,
+            artifacts = {"file": target.name, "download_filename": suggested,
+                         "bytes": target.stat().st_size,
                          "sha256": sha256_file(target), "srt": srt,
                          "marker": marker}
             if not srt["ok"]:
                 error_msg = error_msg or f"SRT 校验失败：{srt}"
+            if not checks["srt_filename_ok"]:
+                error_msg = error_msg or f"下载文件名缺少 .srt 或与输入主名不一致：{suggested!r}"
             shot("04-exported.png")
 
         third_party = [n for n in network if not same_origin(n["url"])]
@@ -291,11 +339,14 @@ def main(argv=None) -> int:
 
     required = (
         ["engine_not_ready", "notready_badge", "weights_absent_in_prepare", "file_selected",
+         "language_options_present", "language_selected",
          "transcribe_disabled_in_not_ready", "no_upload_or_job"]
         if args.prepare_only
         else ["engine_ready", "no_demo", "weights_present_in_real", "ffmpeg_available",
-              "file_selected", "job_done", "segments_rendered", "segments_chinese",
-              "edit_applied", "srt_downloaded", "srt_content_valid", "player_ready"]
+              "file_selected", "language_options_present", "language_selected",
+              "job_done", "segments_rendered", "segments_language_match",
+              "edit_applied", "srt_downloaded", "srt_filename_ok", "srt_content_valid",
+              "player_ready"]
     )
     ok = (
         not error_msg
@@ -311,6 +362,7 @@ def main(argv=None) -> int:
         "started_at": started,
         "finished_at": finished,
         "prepare_only": bool(args.prepare_only),
+        "language": args.language,
         "browser": {"channel": "msedge", "headless": True, "viewport": VIEWPORT},
         "input": {"path": str(input_path), "bytes": input_path.stat().st_size,
                   "sha256": sha256_file(input_path)},
@@ -326,6 +378,7 @@ def main(argv=None) -> int:
         "mode": "prepare-only" if args.prepare_only else "real",
         "base_url": base,
         "port": port,
+        "language": args.language,
         "duration_s": round(time.time() - t0, 2),
         "config_payload": status_payload,
         "badge": badge_text,

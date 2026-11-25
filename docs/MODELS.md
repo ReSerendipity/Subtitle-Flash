@@ -39,6 +39,18 @@ Subtitle-Flash 首版只使用两个 Qwen 官方模型。**权重不入库、不
   因此本项目不把 vLLM 当作 Windows 原生后端。
 - ASR 模型按需懒加载并常驻；ForcedAligner 仅在勾选“生成时间戳”时加载，推理后立即释放显存。
 
+## 输入解码边界（R5-A 契约测试）
+
+- 所有输入最终统一为 **16 kHz、单声道、float32**：WAV 用 soundfile 直接读取并按需线性重采样；
+  MP3/MP4/M4A/MKV/MOV/WEBM 经本机 FFmpeg `-vn -ac 1 -ar 16000 -c:a pcm_s16le` 提取，视频流丢弃。
+- 本机 FFmpeg 缺失时抛出 `FfmpegMissingError`，任务状态为 `ERROR`，不会静默跳过或伪造成功。
+- 合成契约测试（`tests/test_video_decode.py`）只证明**解码路径**：1.5 s H.264 + AAC 立体声
+  44.1/48 kHz 的 MP4/MKV → 16 kHz PCM_16 单声道；不代表真实影视/录屏视频的全部鲁棒性。
+- 长音频契约测试（`tests/test_long_audio.py`）使用 95 s 合成音与 `FakeTranscriber`，只证明 30 s
+  分块、时间戳偏移、进度、取消与失败不重试；**不代表真实 ASR 在长音频上的识别质量**。
+- 浏览器脚本的语言选项（`--language auto|zh|en`）通过准备阶段与 API 契约验证；真实多语种识别
+  质量仍需逐语言真实权重回归（本轮只实测中文与英文短样本）。
+
 ## 明确不使用的模型
 
 - SenseVoiceSmall（许可冲突未解决，且本轮用户授权只覆盖两个 Qwen 模型）。

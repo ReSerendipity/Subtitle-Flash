@@ -3,6 +3,7 @@
 使用假引擎注入，保证测试快速且不依赖 GPU；真实模型推理见 test_qwen_real.py。
 """
 import os
+import re
 import time
 
 import pytest
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 from subtitle_flash import server
 from subtitle_flash.engine import FakeTranscriber
 from subtitle_flash.jobs import JobRunner
+from subtitle_flash.server import export_filename
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZH_WAV = os.path.join(ROOT, "assets", "samples", "zh_16k.wav")
@@ -115,3 +117,69 @@ def test_unsupported_upload_and_missing_job_errors():
     )
     assert missing.status_code == 404
     assert client.get("/api/jobs/deadbeef").status_code == 404
+
+
+def _upload_and_transcribe(filename: str) -> str:
+    with open(ZH_WAV, "rb") as f:
+        payload = f.read()
+    up = client.post("/api/upload", files={"file": (filename, payload, "audio/wav")})
+    assert up.status_code == 200, up.text
+    created = client.post(
+        "/api/jobs", json={"path": up.json()["path"], "language": "zh", "timestamps": False}
+    )
+    assert created.status_code == 200, created.text
+    job = _wait_done(created.json()["job_id"])
+    assert job["status"] == "DONE", job["error"]
+    return created.json()["job_id"]
+
+
+@pytest.mark.parametrize(
+    "fmt, media_prefix, body_check",
+    [
+        ("srt", "application/x-subrip", lambda body: " --> " in body),
+        ("vtt", "text/vtt", lambda body: body.startswith("WEBVTT")),
+        ("txt", "text/plain", lambda body: "WEBVTT" not in body and "-->" not in body),
+        ("json", "application/json", lambda body: '"segments"' in body),
+    ],
+)
+def test_export_sends_attachment_filename_for_each_format(fmt, media_prefix, body_check):
+    job_id = _upload_and_transcribe("zh_16k.wav")
+    resp = client.get(f"/api/jobs/{job_id}/export?fmt={fmt}")
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"].startswith(media_prefix)
+    assert resp.headers["x-content-type-options"] == "nosniff"
+
+    disposition = resp.headers["content-disposition"]
+    assert disposition.startswith("attachment;")
+    assert f'filename="zh_16k.{fmt}"' in disposition
+    assert f"filename*=UTF-8''zh_16k.{fmt}" in disposition
+    assert body_check(resp.text)
+
+
+def test_export_preserves_chinese_filename_with_ascii_fallback():
+    from urllib.parse import unquote
+
+    job_id = _upload_and_transcribe("中文 样本.wav")
+    resp = client.get(f"/api/jobs/{job_id}/export?fmt=srt")
+    disposition = resp.headers["content-disposition"]
+    assert 'filename="subtitle.srt"' in disposition  # 纯 ASCII 回退，兼容旧客户端
+    encoded = disposition.split("filename*=UTF-8''", 1)[1]
+    assert unquote(encoded) == "中文 样本.srt"
+    assert "中文" not in disposition.split("filename*=")[0]  # ASCII 段不得混入非 ASCII
+
+
+def test_export_filename_sanitizes_and_keeps_suffix():
+    assert export_filename("C:\\tmp\\clip.mp4", "srt") == "clip.srt"
+    assert export_filename("../../evil.wav", "vtt") == "evil.vtt"
+    assert export_filename("", "json") == "subtitle.json"
+    assert export_filename("CON.wav", "srt") == "subtitle-CON.srt"
+    for bad in ("a<b>:c?.wav", "line\nbreak.wav", "dir/name.wav", " trailing. .wav"):
+        name = export_filename(bad, "txt")
+        assert name.endswith(".txt")
+        assert not re.search(r'[<>:"/\\|?*\x00-\x1f]', name), name
+        assert name.strip() == name and not name.startswith(".")
+
+
+def test_export_rejects_unknown_format():
+    job_id = _upload_and_transcribe("zh_16k.wav")
+    assert client.get(f"/api/jobs/{job_id}/export?fmt=vtt2").status_code == 400

@@ -6,14 +6,16 @@
 
 > 状态：源码、真实权重与浏览器真实链路均在本机验证。中英文转写与 ForcedAligner 时间戳已在
 > RTX 5070 Ti Laptop 12GB 实测；Edge 真实页面已完成上传 → 转写 → 编辑 → 导出 SRT → 播放器闭环。
-> 详见 `docs/MODELS.md` 与阶段报告。
+> 详见 `docs/MODELS.md` 与阶段报告。R5-A 追加了下载文件名、95 s 长音频、多语种参数与
+> MP4/MKV 解码的 fake/合成契约测试，不等同真实模型长音频回归。
 
 ## 功能
 
 - 导入 WAV / MP3 / MP4 等；视频用本地 FFmpeg 提取音频，缺 FFmpeg 会明确报错。
-- 中文 / 英文转写（可选自动语种检测），输出 **SRT / VTT / TXT / JSON**。
+- 中文 / 英文转写（可选自动语种检测），输出 **SRT / VTT / TXT / JSON**；导出响应带
+  `Content-Disposition`，下载文件名保留源文件主名与正确后缀（如 `zh_16k.srt`）。
 - 时间段列表、文本编辑、点击播放定位、编辑后重新导出。
-- 长音频按 30 秒分块，显示进度，支持取消。
+- 长音频按 30 秒分块，显示进度，支持取消；任一分块失败即终止任务，不自动重试。
 - 无权重时界面明确显示 `NOT_READY`；有权重后显示真实 `READY / LOADING / ERROR`。
 - ASR 模型按需懒加载；ForcedAligner 仅在需要时间戳时加载，推理后立即释放显存。
 
@@ -58,25 +60,57 @@ $env:PYTHONPATH="src"
 ## 测试
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q                    # 假引擎/格式/音频分支
+.\.venv\Scripts\python.exe -m pytest -q                    # 假引擎/格式/音频/长音频/视频契约
 $env:SUBTITLE_FLASH_REAL="1"; .\.venv\Scripts\python.exe -m pytest -q -m real   # 真实 Qwen
 ```
+
+当前：**75 passed / 2 skipped**（2 skipped 为需真实权重的标记测试）。新增契约测试全部使用
+`FakeTranscriber` 与运行时合成素材，不加载权重、不下载、不跑 GPU。
+
+### 覆盖与边界（R5-A）
+
+已由自动化测试覆盖：
+
+- **导出文件名**：SRT/VTT/TXT/JSON 均返回 `Content-Disposition: attachment`，文件名为源文件主名 +
+  正确后缀；中文名用 RFC 5987 `filename*=UTF-8''…` 保留，ASCII 回退为 `subtitle.<ext>`。
+- **长音频**：95 s 合成 WAV → 4 个 30 s 分块（30/30/30/5 s），绝对时间戳叠加偏移；进度中间态
+  单调递增到 1.0；取消丢弃部分结果；分块失败（第 1/2/4 块）立即 ERROR，不重试、不提交已算分块。
+- **多语种参数**：`zh → Chinese`、`en → English`、`auto → None` 的引擎入参映射；浏览器准备阶段
+  校验语言下拉 `auto/zh/en` 完整、`--language` 选中值正确、文件选择与 NOT_READY 按钮禁用。
+- **视频解码**：本机 FFmpeg 现场生成 1.5 s MP4/MKV（H.264 + AAC 立体声 44.1/48 kHz），验证
+  `probe` 读时长/声道，`decode_to_mono_16k` 输出 16 kHz、PCM_16、单声道且丢弃视频流。
+
+未覆盖（需要真实模型/真实素材）：
+
+- 真实 ASR 的长音频（>30 s）推理、真实多语种识别质量、并发多任务（`max_workers=1`）。
+- 真实影视/录屏视频：可变帧率、旋转元数据、5.1 声道、字幕烧录、损坏容器/无音轨。
+- 其他 28 种语言/方言、数小时级超长音频、低信噪比与强噪声鲁棒性。
+- 非 Edge 浏览器通道；真实下载文件名仅在 API 层与真实浏览器阶段断言，准备阶段不触发下载。
 
 ### 浏览器验收（`scripts/browser_real.py`）
 
 ```powershell
 $PY = "<装有 Playwright 的 Python>"                     # 复用本机已有解释器，不下载浏览器二进制
 
-# 准备阶段：仅验证 NOT_READY 语义与文件选择，禁止上传与创建任务
-& $PY scripts\browser_real.py --prepare-only --base-url http://127.0.0.1:8873
+# 准备阶段（中文）：验证 NOT_READY 语义、语言选项与文件选择，禁止上传与创建任务
+& $PY scripts\browser_real.py --prepare-only --base-url http://127.0.0.1:8873 `
+  --language zh --input assets\samples\zh_16k.wav
+
+# 准备阶段（英文样例）
+& $PY scripts\browser_real.py --prepare-only --base-url http://127.0.0.1:8873 `
+  --language en --input assets\samples\en_16k.wav
 
 # 真实阶段：服务已启动且 /api/config 为 READY
 & $PY scripts\browser_real.py --base-url http://127.0.0.1:8873 `
-  --input assets\samples\zh_16k.wav --output-dir results\browser-real-<YYYYMMDD-HHMMSS>
+  --language zh --input assets\samples\zh_16k.wav `
+  --output-dir results\browser-real-<YYYYMMDD-HHMMSS>
 ```
 
 - 固定系统 Edge（Playwright `channel="msedge"`）、headless、viewport 1440×1000，只访问 `127.0.0.1`。
-- 真实阶段强制 `no_demo`，并逐项断言：页面 READY、上传、转写完成、段落渲染、编辑标记进入导出 SRT、播放器可播放。
+- `--language` 取 `auto|zh|en`；准备阶段断言下拉选项完整且选中值一致，真实阶段按该语言转写并校验
+  首段文本语种特征。
+- 真实阶段强制 `no_demo`，并逐项断言：页面 READY、上传、转写完成、段落渲染、编辑标记进入导出 SRT、
+  下载文件名以 `.srt` 结尾且与输入主名一致、播放器可播放。
 - 产物：阶段截图、`acceptance.json`（`ok=true`）、`metrics.json`、`network.json`、`console.log`、`pageerror.log`；`results/` 不入库。
 
 ## 真实测试结果（本机 RTX 5070 Ti Laptop 12GB / torch 2.11.0+cu128 / bfloat16）
@@ -86,8 +120,9 @@ $PY = "<装有 Playwright 的 Python>"                     # 复用本机已有�
 | 中文 WAV | 11.40 s | “字幕精简版”等关键词全部命中 | 0.08–10.64 s | 3.52 GB |
 | 英文 WAV | 13.66 s | 关键词命中（品牌词被识别为“Subtitle Light”） | 0.08–12.96 s | 3.54 GB |
 
-未覆盖边界：其他 28 种语言/方言、超过数小时的长音频、并发多任务。
-命令与原始输出见阶段报告 `phase-b.md`（项目外 orchestrator reports 目录）。
+上表只覆盖约 11–14 s 的中/英文真实样本；长音频、多语种与视频解码的契约边界见上文
+「覆盖与边界（R5-A）」，真实模型的长音频回归留待 R5-B。命令与原始输出见阶段报告
+`phase-b.md`（项目外 orchestrator reports 目录）。
 
 ## 许可
 
