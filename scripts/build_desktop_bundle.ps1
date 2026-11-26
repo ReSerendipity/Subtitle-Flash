@@ -177,14 +177,14 @@ Write-Host '=============================================='
 
 # ------------------------------------------------------- 版本三件套 ----
 Write-Step '[门禁] 版本三件套与主仓一致'
-$pkgVersion = (Get-Content -LiteralPath (Join-Path $Root 'desktop\package.json') -Raw | ConvertFrom-Json).version
-$confVersion = (Get-Content -LiteralPath (Join-Path $Root 'desktop\src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json).version
+$pkgVersion = (Get-Content -LiteralPath (Join-Path $Root 'desktop\package.json') -Raw -Encoding utf8 | ConvertFrom-Json).version
+$confVersion = (Get-Content -LiteralPath (Join-Path $Root 'desktop\src-tauri\tauri.conf.json') -Raw -Encoding utf8 | ConvertFrom-Json).version
 $cargoVersion = [regex]::Match(
-    (Get-Content -LiteralPath (Join-Path $Root 'desktop\src-tauri\Cargo.toml') -Raw),
+    (Get-Content -LiteralPath (Join-Path $Root 'desktop\src-tauri\Cargo.toml') -Raw -Encoding utf8),
     '(?m)^version\s*=\s*"([^"]+)"'
 ).Groups[1].Value
 $initVersion = [regex]::Match(
-    (Get-Content -LiteralPath (Join-Path $Root 'src\subtitle_flash\__init__.py') -Raw),
+    (Get-Content -LiteralPath (Join-Path $Root 'src\subtitle_flash\__init__.py') -Raw -Encoding utf8),
     '(?m)^__version__\s*=\s*"([^"]+)"'
 ).Groups[1].Value
 foreach ($v in @($pkgVersion, $confVersion, $cargoVersion, $initVersion)) {
