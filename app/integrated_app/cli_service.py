@@ -25,17 +25,20 @@ if str(SRC) not in sys.path:
 
 from subtitle_flash import __version__  # noqa: E402
 from subtitle_flash.audio import SUPPORTED_EXTENSIONS, find_ffmpeg  # noqa: E402
-from subtitle_flash.engine import ModelCatalog, build_engine, models_root  # noqa: E402
+from subtitle_flash.engine import (  # noqa: E402
+    ENGINE_REGISTRY,
+    ModelCatalog,
+    available_engines,
+    build_engine,
+    models_root,
+)
 from subtitle_flash.formats import Segment, Word, to_json, to_srt, to_txt, to_vtt  # noqa: E402
 from subtitle_flash.jobs import STATUS_DONE  # noqa: E402
 
 STATUS_ERROR = "ERROR"
 STATUS_CANCELLED = "CANCELLED"
 
-ENGINES = {
-    "qwen": "Qwen3-ASR-0.6B（Transformers 本地权重）",
-    "fake": "FakeTranscriber（确定性测试引擎，不产出真实字幕）",
-}
+ENGINES = available_engines()  # 分派表单一事实源，禁止在 CLI 里另立一份
 
 
 class NotReadyError(RuntimeError):
@@ -60,12 +63,12 @@ def _catalog() -> ModelCatalog:
 
 
 def _build(engine: str, catalog: ModelCatalog | None = None):
-    if engine not in ENGINES:
-        raise ValueError(f"未知引擎 {engine}；可选：{', '.join(ENGINES)}")
+    if engine not in ENGINE_REGISTRY:
+        raise ValueError(f"未知引擎 {engine}；可选：{', '.join(ENGINE_REGISTRY)}")
     catalog = catalog or _catalog()
     if engine == "fake":
         return build_engine(catalog, fake_mode="ok")
-    return build_engine(catalog)
+    return build_engine(catalog, engine=engine)
 
 
 def _require_ready(engine: str, path: str, catalog: ModelCatalog) -> None:

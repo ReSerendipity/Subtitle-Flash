@@ -77,6 +77,21 @@ def test_usage_and_not_ready_exit_codes(cli_env: dict[str, str], tmp_path: Path)
     assert body["code"] == "NOT_READY" and body["hints"], body
 
 
+def test_missing_ffmpeg_maps_to_not_ready_with_hints(cli_env: dict[str, str], tmp_path: Path) -> None:
+    fake_mp3 = tmp_path / "voice.mp3"
+    fake_mp3.write_bytes(b"ID3\x04\x00\x00\x00")
+    env = cli_env.copy()
+    env["PATH"] = str(tmp_path)  # 无 ffmpeg
+    env["SUBTITLE_FLASH_FFMPEG"] = str(tmp_path / "missing-ffmpeg.exe")
+    env["SUBTITLE_FLASH_FFMPEG_DIR"] = str(tmp_path / "no-such-dir")
+
+    proc = run_cli(["transcribe", "-i", str(fake_mp3), "--engine", "fake", "--no-remote", "--json"], env)
+    assert proc.returncode == 3, proc.stderr
+    body = payload(proc)
+    assert body["code"] == "NOT_READY" and "FFmpeg" in body["error"]
+    assert any("PATH" in hint or "SUBTITLE_FLASH_FFMPEG" in hint for hint in body["hints"])
+
+
 def test_transcribe_jobs_edit_export_full_flow(cli_env: dict[str, str], tmp_path: Path) -> None:
     out_dir = tmp_path / "exports"
     proc = run_cli(

@@ -40,6 +40,9 @@ class Job:
     detected_language: str = ""
     engine_name: str = ""
     vram_gb: float = 0.0
+    #: 有界重试计数：分块/对齐的瞬时失败自动重试，但绝不超过 max_retries。
+    retries: int = 0
+    retry_log: List[str] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
     def to_dict(self) -> dict:
@@ -58,15 +61,64 @@ class Job:
             "detected_language": self.detected_language,
             "engine": self.engine_name,
             "vram_gb": self.vram_gb,
+            "retries": self.retries,
+            "retry_log": list(self.retry_log),
         }
 
 
 class JobRunner:
-    def __init__(self, engine: Transcriber, max_workers: int = 1):
+    def __init__(self, engine: Transcriber, max_workers: int = 1, max_retries: int = 2):
         self.engine = engine
         self.jobs: Dict[str, Job] = {}
+        self.max_retries = max(0, max_retries)
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="subtitle")
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _chunk_variant(samples, attempt: int):
+        """有界重试的边界调整：0 原样；1 去掉首尾各 0.5 s；2 取前半段。
+
+        不换 seed（本引擎无随机种子），也不无限重试；只针对可能的 ASR 输入边界问题
+        做两次确定性调整。短样本直接回退原样，避免切出空数组。
+        """
+        if attempt == 0 or len(samples) < 16000 * 3:
+            return samples
+        if attempt == 1:
+            trim = int(0.5 * 16000)
+            return samples[trim:-trim]
+        return samples[: len(samples) // 2]
+
+    def _run_chunk(self, job: Job, chunk, lang_arg: str | None):
+        """转写 + 对齐整体有界重试；保留最长文本。AudioError/取消不重试（根因明确）。"""
+        last_exc: Exception | None = None
+        best: tuple[str, str, list] | None = None
+        for attempt in range(self.max_retries + 1):
+            self._check_cancel(job)
+            samples = self._chunk_variant(chunk.samples, attempt)
+            if attempt:
+                job.stage = f"重试分块 {chunk.index + 1}/{attempt}"
+            try:
+                text, lang = self.engine.transcribe_chunk(samples, lang_arg)
+                words = []
+                if job.timestamps and text.strip():
+                    words = self.engine.align(samples, text, lang or "Chinese")
+                if best is None or len(text) > len(best[0]):
+                    best = (text, lang, words)
+                if text.strip():
+                    return best
+            except (AudioError, JobCancelled):
+                raise
+            except Exception as exc:  # noqa: BLE001 - 瞬时失败才重试，最终仍显式报错
+                last_exc = exc
+                job.retries += 1
+                job.retry_log.append(
+                    f"分块 {chunk.index + 1} 第 {attempt + 1} 次失败：{type(exc).__name__}: {exc}"
+                )
+            if attempt < self.max_retries:
+                job.stage = f"重试分块 {chunk.index + 1}（{attempt + 1}/{self.max_retries}）"
+        if best is not None:
+            return best
+        raise last_exc or RuntimeError(f"分块 {chunk.index + 1} 失败且无可用结果")
 
     def create(self, source: str, language: str, timestamps: bool) -> Job:
         job = Job(
@@ -120,7 +172,7 @@ class JobRunner:
             for chunk in chunks:
                 self._check_cancel(job)
                 job.stage = f"转写 {chunk.index + 1}/{len(chunks)}"
-                text, lang = self.engine.transcribe_chunk(chunk.samples, lang_arg)
+                text, lang, words = self._run_chunk(job, chunk, lang_arg)
                 if lang:
                     detected = lang
                 texts.append(text)
@@ -129,16 +181,14 @@ class JobRunner:
 
                 if job.timestamps:
                     self._check_cancel(job)
-                    if text.strip():
-                        words = self.engine.align(chunk.samples, text, lang or "Chinese")
-                        for w in words:
-                            all_words.append(
-                                Word(
-                                    text=w.text,
-                                    start=round(w.start + chunk.offset, 3),
-                                    end=round(w.end + chunk.offset, 3),
-                                )
+                    for w in words:
+                        all_words.append(
+                            Word(
+                                text=w.text,
+                                start=round(w.start + chunk.offset, 3),
+                                end=round(w.end + chunk.offset, 3),
                             )
+                        )
                     done += 1
                     job.progress = 0.9 * (done / total)
 

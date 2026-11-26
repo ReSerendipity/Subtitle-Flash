@@ -98,6 +98,15 @@ Aligner 每次对齐仍加载并释放，未宣称这部分提速。
 - 分块失败：实现**有界重试**（默认最多 2 次，仅对可恢复的 `Exception` 且非 `AudioError` / `JobCancelled`），保留最长/最完整结果；保留 `JobRunner(max_retries=0)` 关闭开关供既有"不重试"契约测试使用，避免无声破坏既有行为。
 - 字幕质量先人眼定性再数值回归；真实长音频冒烟记录时长 / 墙钟 / 显存 / 日志计数。
 
+**S4 实测（2026-11-26，真实 Qwen 权重，RTX 5070 Ti Laptop 12GB）：**
+把已验证的 11.40 s 中文样本按 0.3 s 静音拼接为 34.802 s（预期 2 个 30 s 分块），
+`subtitle transcribe --engine qwen --no-remote` 退出码 0，`status=DONE`，
+`word_count=117`、`segment_count=9`、`vram_gb=3.661`、`retries=0`，墙钟 672.75 s。
+分段文本按「大家好欢迎使用字幕精简版…希望结果准确」重复三次，与合成素材的三次重复
+一一对应，末段时间 34.08 s 覆盖整段音频；**人眼定性通过**（非自然长语音，不能据此宣称
+真实影视长音频的字幕质量，只验证分块/时间戳/文本链路稳定）。原始记录见本机
+`D:\R5Build\Subtitle-Flash\s4-smoke\real-long-smoke.json`。
+
 ## 3. 分阶段决策记录
 
 | 阶段 | 决策 | 关键理由 |

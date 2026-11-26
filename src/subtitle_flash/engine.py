@@ -255,8 +255,26 @@ class QwenTranscriber:
         }
 
 
-def build_engine(catalog: Optional[ModelCatalog] = None, fake_mode: Optional[str] = None) -> Transcriber:
+#: 引擎分派表的单一事实源。CLI / 服务层 / 测试的选择项都从这里取，避免
+#: "registry 有、service layer 漏注册" 的静默失败。
+ENGINE_REGISTRY = {
+    "qwen": ("Qwen3-ASR-0.6B", QwenTranscriber),
+    "fake": ("FakeTranscriber（测试用）", FakeTranscriber),
+}
+
+
+def available_engines() -> dict[str, str]:
+    return {key: label for key, (label, _) in ENGINE_REGISTRY.items()}
+
+
+def build_engine(
+    catalog: Optional[ModelCatalog] = None,
+    fake_mode: Optional[str] = None,
+    engine: str = "qwen",
+) -> Transcriber:
+    if engine not in ENGINE_REGISTRY:
+        raise ValueError(f"未知引擎 {engine}；可选：{', '.join(ENGINE_REGISTRY)}")
     catalog = catalog or ModelCatalog()
     if fake_mode is not None:
         return FakeTranscriber(mode=fake_mode)
-    return QwenTranscriber(catalog)
+    return ENGINE_REGISTRY[engine][1](catalog)

@@ -34,10 +34,16 @@ def _wait(job, timeout: float = 30.0):
 class RecordingFake(FakeTranscriber):
     name = "recording-fake"
 
-    def __init__(self, delay: float = 0.0, fail_on_call: int | None = None):
+    def __init__(
+        self,
+        delay: float = 0.0,
+        fail_on_call: int | None = None,
+        fail_on_calls: set[int] | None = None,
+    ):
         super().__init__(mode="ok")
         self.delay = delay
         self.fail_on_call = fail_on_call
+        self.fail_on_calls = fail_on_calls
         self.chunk_seconds: list[float] = []
         self.languages: list[str | None] = []
         self.align_calls = 0
@@ -45,8 +51,11 @@ class RecordingFake(FakeTranscriber):
     def transcribe_chunk(self, samples, language):
         self.chunk_seconds.append(round(len(samples) / 16000.0, 3))
         self.languages.append(language)
-        if self.fail_on_call is not None and len(self.chunk_seconds) == self.fail_on_call:
+        n = len(self.chunk_seconds)
+        if self.fail_on_call is not None and n == self.fail_on_call:
             raise RuntimeError(f"boom at chunk {self.fail_on_call}")
+        if self.fail_on_calls and n in self.fail_on_calls:
+            raise RuntimeError(f"persistent boom at call {n}")
         if self.delay:
             time.sleep(self.delay)
         return super().transcribe_chunk(samples, language)
@@ -121,28 +130,52 @@ def test_long_job_cancel_discards_partial_results(long_wav):
 
 
 @pytest.mark.parametrize("fail_on_call", [1, 2, 4])
-def test_long_job_failure_aborts_without_retry(long_wav, fail_on_call):
+def test_long_job_transient_failure_is_retried_bounded(long_wav, fail_on_call):
+    """S4：瞬时分块失败有界重试后成功，重试次数与日志可验证。"""
     engine = RecordingFake(fail_on_call=fail_on_call)
     runner = JobRunner(engine)
     job = runner.create(long_wav, language="zh", timestamps=True)
     _wait(job)
 
-    assert job.status == STATUS_ERROR
-    assert f"boom at chunk {fail_on_call}" in job.error
-    assert len(engine.chunk_seconds) == fail_on_call, "失败分块不得被重试或继续后续分块"
-    assert job.words == [] and job.segments == []
-    assert job.progress < 1.0
+    assert job.status == STATUS_DONE, job.error
+    assert len(engine.chunk_seconds) == 5, "4 个分块 + 1 次重试"
+    assert job.retries == 1
+    assert any(f"分块 {((fail_on_call - 1) % 4) + 1} 第 1 次失败" in line for line in job.retry_log)
+    assert job.segments and job.progress == 1.0
 
 
-def test_long_job_failure_at_last_chunk_keeps_prior_chunks_uncommitted(long_wav):
+def test_long_job_failure_at_last_chunk_is_retried(long_wav):
     engine = RecordingFake(fail_on_call=4)
     runner = JobRunner(engine)
     job = runner.create(long_wav, language="zh", timestamps=False)
     _wait(job)
+    assert job.status == STATUS_DONE, job.error
+    assert len(engine.chunk_seconds) == 5
+    assert job.progress == 1.0
+
+
+def test_persistent_failure_stops_after_bounded_retries(long_wav):
+    """连续失败必须封顶，保留既有'不无限重试'的安全边界。"""
+    engine = RecordingFake(fail_on_calls={1, 2, 3, 4, 5, 6})
+    runner = JobRunner(engine, max_retries=2)
+    job = runner.create(long_wav, language="zh", timestamps=False)
+    _wait(job)
     assert job.status == STATUS_ERROR
-    assert len(engine.chunk_seconds) == 4
+    assert len(engine.chunk_seconds) == 3, "1 次初始 + 2 次重试"
+    assert job.retries == 3
     assert job.words == [] and job.segments == []
-    assert job.progress < 0.9
+    assert job.progress < 1.0
+
+
+def test_retry_can_be_disabled(long_wav):
+    """显式 max_retries=0 保留旧契约，便于契约回归与根因实验。"""
+    engine = RecordingFake(fail_on_call=1)
+    runner = JobRunner(engine, max_retries=0)
+    job = runner.create(long_wav, language="zh", timestamps=False)
+    _wait(job)
+    assert job.status == STATUS_ERROR
+    assert len(engine.chunk_seconds) == 1
+    assert job.retries == 1
 
 
 @pytest.mark.parametrize("language, expected", [("zh", "Chinese"), ("en", "English"), ("auto", None)])
