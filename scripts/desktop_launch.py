@@ -46,7 +46,31 @@ def _prepare_environment(app_root: Path) -> dict[str, str]:
         except OSError:
             pass
 
-    return {"models_dir": models_dir, "data_dir": data_dir, "ffmpeg_dir": str(ffmpeg_dir)}
+    return {
+        "models_dir": models_dir,
+        "data_dir": data_dir,
+        "ffmpeg_dir": str(ffmpeg_dir),
+        "port_file": str(Path(data_dir) / ".server_port"),
+    }
+
+
+def _write_port_file(path: str, port: int) -> None:
+    """写纯数字端口文件，供 CLI 服务发现读取（原子替换，避免读到半个数字）。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".port.tmp")
+    tmp.write_text(str(port), encoding="ascii")
+    tmp.replace(target)
+
+
+def _remove_port_file(path: str, port: int) -> None:
+    """仅清理本次进程写的端口，避免删掉后来者的文件。"""
+    target = Path(path)
+    try:
+        if target.read_text(encoding="ascii").strip() == str(port):
+            target.unlink()
+    except (OSError, ValueError):
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -92,7 +116,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[Subtitle-Flash] 启动失败：导入依赖异常（{exc}）", file=sys.stderr, flush=True)
         return 2
 
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    _write_port_file(paths["port_file"], args.port)
+    print(f"[Subtitle-Flash] 端口文件：{paths['port_file']}", flush=True)
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    finally:
+        _remove_port_file(paths["port_file"], args.port)
     return 0
 
 

@@ -178,6 +178,8 @@ class QwenTranscriber:
                 self.state = ENGINE_STATE_NOT_READY
                 raise EngineError("Qwen3-ASR-0.6B 权重不存在（NOT_READY）")
             self.state = ENGINE_STATE_LOADING
+            # KPI 锚点：CLI 直调与 HTTP 复用对比时统计 "自动加载" 出现次数。
+            print("[subtitle-flash] 自动加载 ASR 权重...", flush=True)
             try:
                 from qwen_asr import Qwen3ASRModel
 

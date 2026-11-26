@@ -78,6 +78,7 @@ Write-Step '[归档] git archive（只含跟踪代码）'
 $tarPath = Join-Path $env:TEMP ("subtitle-stage-{0}.tar" -f [guid]::NewGuid().ToString('N'))
 $archivePaths = @(
     'src',
+    'app',
     'static',
     'config',
     'docs',
