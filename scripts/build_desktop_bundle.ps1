@@ -333,7 +333,7 @@ if ($SkipSmoke) {
     if ($config.data_dir -ne (Join-Path $smokeDir 'data')) { throw "staging 数据目录未采纳环境覆盖：$($config.data_dir)" }
     if (-not $config.ffmpeg_available) { throw 'staging 未探测到随包 FFmpeg' }
 
-    $page = Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -TimeoutSec 10
+    $page = Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -TimeoutSec 10 -UseBasicParsing
     if ($page.StatusCode -ne 200 -or $page.Content -notmatch 'Subtitle-Flash') { throw '工作台页面异常' }
 
     $pythonLog = Get-ChildItem -LiteralPath (Join-Path $smokeDir 'logs') -Filter 'desktop_python_*.log' |
