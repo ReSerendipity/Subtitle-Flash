@@ -1,10 +1,14 @@
 name: Verify Auto-Relaunch
 
-# 自更新第 7 步端到端验收：在 GitHub runner 上真跑 NSIS /S /RELAUNCH，
-# 验证「安装完自动拉起应用」。runner 从 Release 内网直取完整包 + 数据分卷。
+# 自更新端到端验收：在 GitHub runner 上真跑 NSIS /S /RELAUNCH，验证「安装完自动拉起应用」。
+#
+# 完整安装资产集（客户端 updater 与官网下载同一套）：
+#   唯一 Subtitle-Flash-Setup-v<version>.exe + Subtitle-Flash-Data.7z.001..NNN + SHA256SUMS
+# NSIS 安装段强制要求数据分卷与 Setup 同目录（缺卷直接 Abort），所以本 workflow 必须
+# 下载全部分卷并按 SHA256SUMS 逐文件校验，只验 Setup 的旧口径不成立。
 #
 # 触发：workflow_dispatch 输入 tag（如 v0.1.0）。
-# 判据：安装器退出后 Subtitle-Flash.exe 进程自动出现 + 安装版本正确。
+# 判据：完整资产集齐全且哈希全对；安装器退出后 Subtitle-Flash.exe 进程自动出现 + 版本正确。
 on:
   workflow_dispatch:
     inputs:
@@ -34,35 +38,74 @@ jobs:
           "version=$ver" >> $env:GITHUB_OUTPUT
           Write-Host "target: tag=$tag version=$ver"
 
-      - name: Download installer and data volumes from Release
+      - name: Download complete asset set from Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $tag = "${{ steps.target.outputs.tag }}"
-          $ver = "${{ steps.target.outputs.version }}"
           New-Item -ItemType Directory -Path 'dist/verify' -Force | Out-Null
-          gh release download $tag --repo "${{ github.repository }}" --pattern "Subtitle-Flash*" --dir 'dist/verify'
-          if ($LASTEXITCODE -ne 0) { throw "下载 Release 资产失败: $tag" }
-          $exe = "dist/verify/Subtitle-Flash-Setup-v$ver.exe"
-          if (-not (Test-Path -LiteralPath $exe)) { throw "未见完整安装包: $exe" }
-          $vols = @(Get-ChildItem -LiteralPath 'dist/verify' -Filter 'Subtitle-Flash-Data.7z.*' -File)
-          if ($vols.Count -eq 0) { throw "未见数据分卷：自写 NSIS 需要 Setup 与 Data 分卷同目录" }
+          # 第一次取 Setup + 全部分卷；模式匹配为空时 gh 会失败，从而钉住「分卷必须发布」。
+          gh release download $tag --repo "${{ github.repository }}" --pattern "Subtitle-Flash-*" --dir 'dist/verify'
+          if ($LASTEXITCODE -ne 0) { throw "下载 Release 安装包/数据分卷失败: $tag" }
+          # 第二次单独取清单：SHA256SUMS 不以 Subtitle-Flash 开头，不能被上一个模式覆盖。
+          gh release download $tag --repo "${{ github.repository }}" --pattern "SHA256SUMS" --dir 'dist/verify'
+          if ($LASTEXITCODE -ne 0) { throw "下载 SHA256SUMS 失败: $tag（Release 必须发布完整清单）" }
           Get-ChildItem -LiteralPath 'dist/verify' -File | Select-Object Name, Length | Format-Table
 
-      - name: Verify SHA256
+      - name: Assert complete asset set and verify every SHA256
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $ver = "${{ steps.target.outputs.version }}"
-          $exe = "dist/verify/Subtitle-Flash-Setup-v$ver.exe"
-          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          $shaFile = "$exe.sha256"
-          if (Test-Path -LiteralPath $shaFile) {
-            $expected = (Get-Content -LiteralPath $shaFile -Raw).Trim().Split(' ')[0]
-            if ($hash -ne $expected) { throw "SHA256 不匹配: expected=$expected actual=$hash" }
-          } else {
-            Write-Warning "Release 无 .sha256 资产，跳过比对（实际 hash: $hash）"
+          $dir = 'dist/verify'
+
+          $setups = @(Get-ChildItem -LiteralPath $dir -Filter 'Subtitle-Flash-Setup-*.exe' -File)
+          if ($setups.Count -ne 1) {
+            throw "Release 安装包不唯一：$($setups.Count) 个；完整资产集只允许一个 Setup"
           }
+          $exe = $setups[0]
+          if ($exe.Name -ne "Subtitle-Flash-Setup-v$ver.exe") {
+            throw "安装包名与 tag 不符：$($exe.Name)"
+          }
+
+          $vols = @(Get-ChildItem -LiteralPath $dir -Filter 'Subtitle-Flash-Data.7z.*' -File | Sort-Object Name)
+          if ($vols.Count -eq 0) { throw "未见数据分卷：自写 NSIS 需要 Setup 与 Data 分卷同目录" }
+          for ($i = 0; $i -lt $vols.Count; $i++) {
+            $expected = 'Subtitle-Flash-Data.7z.{0:000}' -f ($i + 1)
+            if ($vols[$i].Name -ne $expected) {
+              throw "数据分卷不连续：期望 $expected，实际 $($vols[$i].Name)"
+            }
+          }
+
+          $sumsFile = Join-Path $dir 'SHA256SUMS'
+          if (-not (Test-Path -LiteralPath $sumsFile)) { throw "Release 缺少 SHA256SUMS，无法校验完整资产集" }
+          $sums = @{}
+          foreach ($line in Get-Content -LiteralPath $sumsFile) {
+            $text = $line.Trim()
+            if (-not $text -or $text.StartsWith('#')) { continue }
+            $parts = $text -split '\s+'
+            if ($parts.Count -lt 2 -or $parts[0].Length -ne 64) { throw "SHA256SUMS 行格式非法：$line" }
+            $sums[$parts[1]] = $parts[0].ToLowerInvariant()
+          }
+          if ($sums.Count -eq 0) { throw 'SHA256SUMS 为空' }
+
+          $required = @($exe.Name) + @($vols.Name)
+          foreach ($name in $required) {
+            if (-not $sums.ContainsKey($name)) { throw "SHA256SUMS 未列出 $name" }
+            $actual = (Get-FileHash -LiteralPath (Join-Path $dir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $sums[$name]) {
+              throw "SHA256 不匹配：$name expected=$($sums[$name]) actual=$actual"
+            }
+            Write-Host "OK  $name  $actual"
+          }
+          foreach ($name in $sums.Keys) {
+            if ($name -ne $exe.Name -and $name -notlike 'Subtitle-Flash-Data.7z.*') {
+              throw "SHA256SUMS 含资产集外文件：$name"
+            }
+          }
+          Write-Host "PASS: 完整资产集 = 1 Setup + $($vols.Count) 个数据分卷 + SHA256SUMS，全部哈希通过"
 
       - name: No pre-existing app (clean runner sanity)
         shell: pwsh
