@@ -38,13 +38,27 @@ function Remove-TreeFast([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     $full = (Resolve-Path -LiteralPath $Path).Path
     if ($full.Length -lt 12) { throw "拒绝删除可疑路径：$full" }
-    & cmd /c "rmdir /s /q `"$full`"" 2>$null | Out-Null
+    Invoke-NativeCapture 'cmd' @('/c', "rmdir /s /q `"$full`"") | Out-Null
+}
+function Invoke-NativeCapture([string]$Exe, [string[]]$Arguments) {
+    # Windows PowerShell 5.1 在 ErrorActionPreference=Stop 时会把原生 stderr 当作终止错误
+    # （NativeCommandError）；git/python/robocopy 正常写 stderr 就会中断 staging 组装。
+    # 仅在本调用内放宽 EAP，退出码仍由调用方严格校验。
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $Exe @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $old
+    }
+    return [pscustomobject]@{ Code = $code; Output = @($output) }
 }
 function Copy-TreeBulk([string]$Source, [string]$Dest) {
     if (-not (Test-Path -LiteralPath $Source)) { throw "源不存在：$Source" }
     New-Item -ItemType Directory -Path $Dest -Force | Out-Null
-    $out = & robocopy $Source $Dest /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 /XD '__pycache__' /XF '*.pyc' 2>&1
-    if ($LASTEXITCODE -ge 8) { throw "robocopy 失败（$LASTEXITCODE）：$($out | Select-Object -Last 5)" }
+    $r = Invoke-NativeCapture 'robocopy' @($Source, $Dest, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/R:1', '/W:1', '/XD', '__pycache__', '/XF', '*.pyc')
+    if ($r.Code -ge 8) { throw "robocopy 失败（$($r.Code)）：$($r.Output | Select-Object -Last 5)" }
 }
 function Get-TreeStats([string]$Path) {
     $files = @(Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue)
@@ -92,10 +106,11 @@ $archivePaths = @(
     'NOTICE',
     'THIRD_PARTY_NOTICES'
 )
-& git -C $Root archive --format=tar --output=$tarPath $SourceRef -- @archivePaths
-if ($LASTEXITCODE -ne 0) { throw "git archive 失败（$LASTEXITCODE）" }
-& "$env:SystemRoot\System32\tar.exe" -xf $tarPath -C $appDir
-if ($LASTEXITCODE -ne 0) { throw "解包 git archive 失败（$LASTEXITCODE）" }
+$gitArgs = @('-C', $Root, 'archive', '--format=tar', "--output=$tarPath", $SourceRef, '--') + $archivePaths
+$r = Invoke-NativeCapture 'git' $gitArgs
+if ($r.Code -ne 0) { throw ("git archive 失败（$($r.Code)）：" + ($r.Output -join "`n")) }
+$r = Invoke-NativeCapture "$env:SystemRoot\System32\tar.exe" @('-xf', $tarPath, '-C', $appDir)
+if ($r.Code -ne 0) { throw ("解包 git archive 失败（$($r.Code)）：" + ($r.Output -join "`n")) }
 Remove-Item -LiteralPath $tarPath -Force
 
 $launch = Join-Path $appDir 'scripts\desktop_launch.py'
@@ -132,9 +147,12 @@ if ($SkipRuntime) {
     if (-not (Test-Path -LiteralPath (Join-Path $destRuntime 'python.exe'))) {
         throw "runtime 复制后缺少 python.exe：$destRuntime"
     }
-    $probe = & (Join-Path $destRuntime 'python.exe') -B -c "import sys, fastapi, uvicorn, numpy, soundfile, librosa, torch, transformers, qwen_asr; print(sys.version.split()[0], torch.__version__)" 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "staging runtime 无法执行：$probe" }
-    Write-Host "    · runtime Python/torch：$probe"
+    $r = Invoke-NativeCapture (Join-Path $destRuntime 'python.exe') @(
+        '-B', '-c',
+        'import sys, fastapi, uvicorn, numpy, soundfile, librosa, torch, transformers, qwen_asr; print(sys.version.split()[0], torch.__version__)'
+    )
+    if ($r.Code -ne 0) { throw ("staging runtime 无法执行：" + ($r.Output -join "`n")) }
+    Write-Host "    · runtime Python/torch：$(($r.Output | Select-Object -Last 1))"
 }
 
 # ------------------------------------------------------------ 缓存清理 ----
@@ -167,7 +185,9 @@ Write-Host ("[统计] app 合计 {0} 文件 / {1}" -f $allStats.Files, (Format-S
 Write-Host ("       其中 src/ {0} 文件 / {1}" -f $codeStats.Files, (Format-Size $codeStats.Bytes))
 
 # ------------------------------------------------------------ manifest ----
-$sourceCommit = (& git -C $Root rev-parse $SourceRef).Trim()
+$r = Invoke-NativeCapture 'git' @('-C', $Root, 'rev-parse', $SourceRef)
+if ($r.Code -ne 0) { throw ("git rev-parse 失败：" + ($r.Output -join "`n")) }
+$sourceCommit = (@($r.Output) -join '').Trim()
 $manifest = [pscustomobject]@{
     schema         = 1
     product        = 'Subtitle-Flash-Desktop'

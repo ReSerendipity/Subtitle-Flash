@@ -60,16 +60,30 @@ function Remove-TreeFast([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     $full = (Resolve-Path -LiteralPath $Path).Path
     if ($full.Length -lt 12) { throw "拒绝删除可疑路径：$full" }
-    & cmd /c "rmdir /s /q `"$full`"" 2>$null | Out-Null
+    Invoke-NativeCapture 'cmd' @('/c', "rmdir /s /q `"$full`"") | Out-Null
+}
+function Invoke-NativeCapture([string]$Exe, [string[]]$Arguments) {
+    # Windows PowerShell 5.1 在 ErrorActionPreference=Stop 时会把原生 stderr 当作终止错误
+    # （NativeCommandError），cargo/7z/python 正常写 stderr 就会中断整个构建。
+    # 仅在本调用内放宽 EAP，退出码仍由调用方严格校验。
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $Exe @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $old
+    }
+    return [pscustomobject]@{ Code = $code; Output = @($output) }
 }
 function Copy-TreeBulk([string]$Source, [string]$Dest, [string[]]$ExcludeDirs = @(), [string[]]$ExcludeFiles = @()) {
     if (-not (Test-Path -LiteralPath $Source)) { throw "源不存在：$Source" }
     New-Item -ItemType Directory -Path $Dest -Force | Out-Null
-    $args = @($Source, $Dest, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/R:1', '/W:1')
-    if ($ExcludeDirs.Count -gt 0) { $args += '/XD'; $args += $ExcludeDirs }
-    if ($ExcludeFiles.Count -gt 0) { $args += '/XF'; $args += $ExcludeFiles }
-    $out = & robocopy @args 2>&1
-    if ($LASTEXITCODE -ge 8) { throw "robocopy 失败（$LASTEXITCODE）：$($out | Select-Object -Last 5)" }
+    $roboArgs = @($Source, $Dest, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/R:1', '/W:1')
+    if ($ExcludeDirs.Count -gt 0) { $roboArgs += '/XD'; $roboArgs += $ExcludeDirs }
+    if ($ExcludeFiles.Count -gt 0) { $roboArgs += '/XF'; $roboArgs += $ExcludeFiles }
+    $r = Invoke-NativeCapture 'robocopy' $roboArgs
+    if ($r.Code -ge 8) { throw "robocopy 失败（$($r.Code)）：$($r.Output | Select-Object -Last 5)" }
 }
 function Get-TreeStats([string]$Path) {
     $files = @(Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue)
@@ -79,10 +93,9 @@ function Get-TreeStats([string]$Path) {
 }
 function Invoke-Logged([string]$Name, [string]$LogDir, [string]$Exe, [string[]]$Arguments) {
     $log = Join-Path $LogDir "$Name.log"
-    $output = & $Exe @Arguments 2>&1
-    $code = $LASTEXITCODE
-    $output | Tee-Object -FilePath $log | Out-Null
-    return [pscustomobject]@{ Code = $code; Output = @($output) }
+    $r = Invoke-NativeCapture $Exe $Arguments
+    $r.Output | Tee-Object -FilePath $log | Out-Null
+    return [pscustomobject]@{ Code = $r.Code; Output = @($r.Output) }
 }
 function Find-Standalone7za([string]$Explicit) {
     $candidates = @(
@@ -230,9 +243,12 @@ Write-Host "    · FFmpeg 随包：$ffmpegBin"
 
 $runtimePython = Join-Path $runtimeDir 'python.exe'
 if (-not (Test-Path -LiteralPath $runtimePython)) { throw "runtime 缺少 python.exe：$runtimeDir" }
-$probe = & $runtimePython -B -c "import sys, fastapi, uvicorn, numpy, soundfile, librosa, torch, transformers, qwen_asr; print('runtime_ok', sys.version.split()[0], 'torch', torch.__version__, 'cuda', torch.version.cuda)" 2>&1
-if ($LASTEXITCODE -ne 0) { throw ("runtime 冒烟失败：" + ($probe -join "`n")) }
-Write-Host "    · $probe"
+$probeResult = Invoke-NativeCapture $runtimePython @(
+    '-B', '-c',
+    "import sys, fastapi, uvicorn, numpy, soundfile, librosa, torch, transformers, qwen_asr; print('runtime_ok', sys.version.split()[0], 'torch', torch.__version__, 'cuda', torch.version.cuda)"
+)
+if ($probeResult.Code -ne 0) { throw ("runtime 冒烟失败：" + ($probeResult.Output -join "`n")) }
+Write-Host "    · $(($probeResult.Output | Where-Object { $_ -match 'runtime_ok' } | Select-Object -Last 1))"
 $rtStats = Get-TreeStats $runtimeDir
 Write-Host ("    · runtime {0} 文件 / {1}" -f $rtStats.Files, (Format-Size $rtStats.Bytes))
 
@@ -333,12 +349,12 @@ if ($SkipSmoke) {
     Write-Host "    · python 日志：$($pythonLog.FullName)"
 
     # 温和关闭：taskkill 不带 /F 发 WM_CLOSE，让壳走 RunEvent::Exit 自清理
-    & taskkill /PID $process.Id 2>$null | Out-Null
+    Invoke-NativeCapture 'taskkill' @('/PID', "$($process.Id)") | Out-Null
     $graceDeadline = (Get-Date).AddSeconds(25)
     while (-not $process.HasExited -and (Get-Date) -lt $graceDeadline) { Start-Sleep -Milliseconds 500 }
     if (-not $process.HasExited) {
         Write-Warning '壳未在 25s 内退出，强制杀进程树'
-        & taskkill /PID $process.Id /T /F 2>$null | Out-Null
+        Invoke-NativeCapture 'taskkill' @('/PID', "$($process.Id)", '/T', '/F') | Out-Null
     }
     Start-Sleep -Seconds 1
 
@@ -378,23 +394,24 @@ $stale = @(Get-ChildItem -LiteralPath $distDir -Filter 'Subtitle-Flash-Data.7z.*
 foreach ($f in $stale) { Remove-Item -LiteralPath $f.FullName -Force }
 Push-Location $stagingDir
 try {
-    $out = & $sevenZip a -t7z "-mx=$Level" "-v${maxBytes}b" $archiveBase 'app' -bso0 -bsp0 2>&1
-    if ($LASTEXITCODE -ne 0) { throw ("7z 打包失败（$LASTEXITCODE）：" + ($out -join "`n")) }
+    $r = Invoke-NativeCapture $sevenZip @('a', '-t7z', "-mx=$Level", "-v${maxBytes}b", $archiveBase, 'app', '-bso0', '-bsp0')
+    if ($r.Code -ne 0) { throw ("7z 打包失败（$($r.Code)）：" + ($r.Output -join "`n")) }
 } finally {
     Pop-Location
 }
 $volumes = @(Get-ChildItem -LiteralPath $distDir -Filter 'Subtitle-Flash-Data.7z.*' -File | Sort-Object Name)
 if ($volumes.Count -eq 0) { throw '未生成任何数据分卷' }
 $firstVolume = $volumes[0].FullName
-$out = & $sevenZip t $firstVolume -bso0 -bsp0 2>&1
-if ($LASTEXITCODE -ne 0) { throw ("7z t 回读失败（$LASTEXITCODE）：" + ($out -join "`n")) }
+$r = Invoke-NativeCapture $sevenZip @('t', $firstVolume, '-bso0', '-bsp0')
+if ($r.Code -ne 0) { throw ("7z t 回读失败（$($r.Code)）：" + ($r.Output -join "`n")) }
 foreach ($v in $volumes) {
     if ($v.Length -gt 1900MB) { throw "分卷 $($v.Name) 超过 1900MB" }
     Write-Host ("    · {0} {1}" -f $v.Name, (Format-Size $v.Length))
 }
 Write-Host '    · 7z t 回读通过'
-$cacheList = & $sevenZip l $firstVolume -bso0 -bsp0 2>&1
-if ($LASTEXITCODE -ne 0) { throw "7z l 失败（$LASTEXITCODE）" }
+$r = Invoke-NativeCapture $sevenZip @('l', $firstVolume, '-bso0', '-bsp0')
+if ($r.Code -ne 0) { throw "7z l 失败（$($r.Code)）" }
+$cacheList = @($r.Output)
 $cacheHits = @($cacheList | Select-String -Pattern '__pycache__|\.pyc$' -SimpleMatch:$false)
 if ($cacheHits.Count -gt 0) { throw "数据卷含字节码缓存 $($cacheHits.Count) 项，拒绝出包" }
 $modelHits = @($cacheList | Select-String -Pattern '\.safetensors|Qwen3-ASR-0\.6B\\model|Qwen3-ForcedAligner-0\.6B\\model' -SimpleMatch:$false)
@@ -421,18 +438,19 @@ if ($SkipInstaller) {
     $appBytes = [long](Get-TreeStats (Join-Path $stagingDir 'app')).Bytes + [long](Get-Item -LiteralPath $stagedShell).Length
     $sizeKb = [string][math]::Round($appBytes / 1KB, 0)
 
-    $out = & $makensis `
-        "/DAPP_VERSION=$Version" `
-        "/DSRC_DIR=$stagingDir" `
-        "/DOUT_DIR=$distDir" `
-        "/DSRC_DATA_DIR=$distDir" `
-        "/DSRC_SHELL=$stagedShell" `
-        "/DSRC_7ZA=$sevenZipStandalone" `
-        "/DAPP_ICON=$icon" `
-        "/DAPP_SIZE_KB=$sizeKb" `
-        $nsi 2>&1
-    $out | Tee-Object -FilePath (Join-Path $logDir 'makensis.log') | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw ("makensis 失败（$LASTEXITCODE），日志：$logDir\makensis.log`n" + (($out | Select-Object -Last 15) -join "`n")) }
+    $r = Invoke-NativeCapture $makensis @(
+        "/DAPP_VERSION=$Version",
+        "/DSRC_DIR=$stagingDir",
+        "/DOUT_DIR=$distDir",
+        "/DSRC_DATA_DIR=$distDir",
+        "/DSRC_SHELL=$stagedShell",
+        "/DSRC_7ZA=$sevenZipStandalone",
+        "/DAPP_ICON=$icon",
+        "/DAPP_SIZE_KB=$sizeKb",
+        $nsi
+    )
+    $r.Output | Tee-Object -FilePath (Join-Path $logDir 'makensis.log') | Out-Null
+    if ($r.Code -ne 0) { throw ("makensis 失败（$($r.Code)），日志：$logDir\makensis.log`n" + (($r.Output | Select-Object -Last 15) -join "`n")) }
     if (-not (Test-Path -LiteralPath $setupExe)) { throw "未生成安装器：$setupExe" }
     $setupVersion = (Get-Item -LiteralPath $setupExe).VersionInfo.ProductVersion
     if ($setupVersion -ne $Version) { throw "安装器 ProductVersion=$setupVersion != $Version" }
