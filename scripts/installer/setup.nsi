@@ -4,6 +4,11 @@
 Unicode true
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "WinMessages.nsh"
+!include "StrFunc.nsh"
+${Using:StrFunc} StrStr
+${Using:StrFunc} UnStrStr
+${Using:StrFunc} UnStrRep
 
 !define APP_NAME "Subtitle-Flash"
 !define APP_DISPLAY_NAME "Subtitle-Flash 字幕工作台"
@@ -58,6 +63,49 @@ Var KEEP_DATA
   Pop $0
   Sleep 1500
 !macroend
+
+; ---------- 全局 CLI 的 PATH 注册（HKCU，幂等） ----------
+!macro AddToUserPath
+  ReadRegStr $0 HKCU "Environment" "Path"
+  ; 两端补 ; 后按完整段匹配，避免把 <INSTDIR>-Other 当成已注册
+  StrCpy $5 ";$0;"
+  ${StrStr} $1 "$5" ";$INSTDIR;"
+  ${If} $1 == ""
+    ${If} $0 == ""
+      WriteRegExpandStr HKCU "Environment" "Path" "$INSTDIR"
+    ${Else}
+      StrCpy $2 "$0" 1 -1
+      ${If} $2 == ";"
+        WriteRegExpandStr HKCU "Environment" "Path" "$0$INSTDIR"
+      ${Else}
+        WriteRegExpandStr HKCU "Environment" "Path" "$0;$INSTDIR"
+      ${EndIf}
+    ${EndIf}
+    SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "Environment" /TIMEOUT=5000
+    DetailPrint "已把 $INSTDIR 加入当前用户 PATH"
+  ${EndIf}
+!macroend
+
+Function un.RemoveFromUserPath
+  ReadRegStr $0 HKCU "Environment" "Path"
+  StrCpy $5 ";$0;"
+  ${UnStrStr} $1 "$5" ";$INSTDIR;"
+  ${If} $1 != ""
+    ${UnStrRep} $2 "$5" ";$INSTDIR;" ";"
+    ${UnStrRep} $3 "$2" ";;" ";"
+    StrCpy $4 "$3" 1
+    ${If} $4 == ";"
+      StrCpy $3 "$3" "" 1
+    ${EndIf}
+    StrCpy $4 "$3" 1 -1
+    ${If} $4 == ";"
+      StrCpy $3 "$3" -1
+    ${EndIf}
+    WriteRegExpandStr HKCU "Environment" "Path" "$3"
+    SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "Environment" /TIMEOUT=5000
+    DetailPrint "已从当前用户 PATH 精确移除 $INSTDIR"
+  ${EndIf}
+FunctionEnd
 
 ; ---------- MUI 页面 ----------
 !define MUI_ABORTWARNING
@@ -141,6 +189,11 @@ Section "${APP_DISPLAY_NAME}" SEC_APP
     Abort
   ${EndIf}
 
+  ; 全局 CLI shim（subtitle.cmd）与当前用户 PATH
+  SetOutPath "$INSTDIR"
+  File /oname=subtitle.cmd "${SRC_DIR}\app\scripts\installer\subtitle.cmd"
+  !insertmacro AddToUserPath
+
   ; 用户数据目录（模型/数据/日志）安装期创建，覆盖安装保留
   CreateDirectory "${USER_DATA_DIR}"
   CreateDirectory "${USER_DATA_DIR}\models"
@@ -154,6 +207,7 @@ Section "${APP_DISPLAY_NAME}" SEC_APP
     CreateShortcut "$SMPROGRAMS\$StartMenuFolder\${APP_DISPLAY_NAME}.lnk" "$INSTDIR\${APP_EXE}"
   !insertmacro MUI_STARTMENU_WRITE_END
   CreateShortcut "$DESKTOP\${APP_DISPLAY_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+  CreateShortcut "$SMPROGRAMS\$StartMenuFolder\Subtitle-Flash CLI.lnk" "$SYSDIR\cmd.exe" '/k "$INSTDIR\subtitle.cmd" --help'
 
   ; HKCU 注册
   WriteRegStr HKCU "${APP_REG_KEY}" "InstallDir" "$INSTDIR"
@@ -188,6 +242,8 @@ Section "Uninstall"
   Delete "$DESKTOP\${APP_DISPLAY_NAME}.lnk"
   !insertmacro MUI_STARTMENU_GETFOLDER Application $StartMenuFolder
   Delete "$SMPROGRAMS\$StartMenuFolder\${APP_DISPLAY_NAME}.lnk"
+  Delete "$SMPROGRAMS\$StartMenuFolder\Subtitle-Flash CLI.lnk"
+  Call un.RemoveFromUserPath
   RMDir "$SMPROGRAMS\$StartMenuFolder"
 
   DeleteRegKey HKCU "${APP_REG_KEY}"

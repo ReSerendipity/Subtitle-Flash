@@ -18,6 +18,9 @@ results/
 .scratch/
 .benchmarks/
 
+# 修改前备份（不入库）
+backups/
+
 # OS / editor
 Thumbs.db
 .DS_Store

@@ -83,6 +83,7 @@ $archivePaths = @(
     'docs',
     'scripts/desktop_launch.py',
     'scripts/download_models.py',
+    'scripts/installer/subtitle.cmd',
     'pyproject.toml',
     'requirements.txt',
     'README.md',
