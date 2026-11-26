@@ -1,18 +1,21 @@
-//! 桌面更新（单一完整包路线）。
+//! 桌面更新（单一完整安装资产集）。
 //!
-//! 官网下载与客户端「检查更新」都指向同一个 `Subtitle-Flash-Setup-v{version}.exe`
-//! （与外置数据分卷同目录）；权重 1.8 GB×2 不入包，见 docs/RELEASE_PROFILE.md。
+//! 官网下载与客户端「检查更新」都指向同一套 Release 资产：唯一
+//! `Subtitle-Flash-Setup-v{version}.exe`、`Subtitle-Flash-Data.7z.001..NNN`
+//! 与 `SHA256SUMS`。NSIS 安装段强制要求数据分卷与 Setup 同目录，缺卷直接 Abort，
+//! 所以客户端自更新必须下载并逐文件校验整个资产集，只取 Setup 一定装不上。
 //!
-//! 自更新七步：自动检测 → 弹窗提示 → 用户点击授权 → 下载完整包 + SHA256 →
+//! 自更新七步：自动检测 → 弹窗提示 → 用户点击授权 → 下载完整资产集并校验 →
 //! 应用有序退出 → NSIS `/S` 安装 → **安装器按 `/RELAUNCH` 拉起应用**。
 //! 第 7 步不能由将死的应用完成，必须托付给安装器。
 //!
-//! 事件契约（前端 `desktop-bridge.js` 消费）：
-//! - `update-progress` `{stage, message}` —— 下载/校验/启动安装器
+//! 事件契约（前端 `index.html` / `desktop-bridge.js` 消费）：
+//! - `update-progress` `{stage, message, ratio?}` —— 下载/校验/启动安装器
 //! - `update-installing` `{version, message}` —— 应用即将退出，安装完自动重启
 
-use std::fs;
-use std::io::Write;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,11 +24,56 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 
-/// 可在发版/ forks 中覆盖：`SUBTITLE_FLASH_UPDATE_REPO=owner/repo`。
+/// 可在发版 / fork 中覆盖：`SUBTITLE_FLASH_UPDATE_REPO=owner/repo`。
 pub const DEFAULT_REPO: &str = "ReSerendipity/Subtitle-Flash";
+/// 唯一完整安装包名模板。
 pub const ASSET_TEMPLATE: &str = "Subtitle-Flash-Setup-v{version}.exe";
+/// 外置数据分卷前缀，卷号固定三位（`.001..NNN`）。
+pub const DATA_PREFIX: &str = "Subtitle-Flash-Data.7z.";
+/// 覆盖 Setup 与全部分卷的校验清单，由 `scripts/build_desktop_bundle.ps1` 生成。
+pub const SUMS_NAME: &str = "SHA256SUMS";
+
 const API_TIMEOUT: Duration = Duration::from_secs(15);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(3600);
+const USER_AGENT: &str = "subtitle-flash-updater";
+const STREAM_CHUNK: usize = 64 * 1024;
+
+/// 资产在完整安装集里的角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetKind {
+    Setup,
+    Data,
+    Sums,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateAsset {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub size: u64,
+    pub kind: AssetKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub current: String,
+    #[serde(default)]
+    pub changelog: String,
+    pub assets: Vec<UpdateAsset>,
+    #[serde(default)]
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateProgress {
+    pub stage: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f64>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 struct GhAsset {
@@ -33,8 +81,6 @@ struct GhAsset {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
-    #[serde(default)]
-    digest: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -46,30 +92,21 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UpdateInfo {
-    pub version: String,
-    pub current: String,
-    pub changelog: String,
-    pub url: String,
-    pub sha256: String,
-    #[serde(default)]
-    pub size: u64,
-    pub asset_name: String,
+/// Release → 待下载资产集（校验通过后才允许交给下载器）。
+struct ReleasePlan {
+    version: String,
+    changelog: String,
+    assets: Vec<UpdateAsset>,
+    total_bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct UpdateProgress {
-    pub stage: String,
-    pub message: String,
-}
-
-fn emit_progress(app: &AppHandle, stage: &str, message: &str) {
+fn emit_progress(app: &AppHandle, stage: &str, message: &str, ratio: Option<f64>) {
     let _ = app.emit(
         "update-progress",
         UpdateProgress {
             stage: stage.to_string(),
             message: message.to_string(),
+            ratio,
         },
     );
 }
@@ -81,8 +118,27 @@ pub fn repo_slug() -> String {
         .unwrap_or_else(|| DEFAULT_REPO.to_string())
 }
 
-pub fn asset_name(version: &str) -> String {
+/// Setup 精确文件名（唯一合法安装包名）。
+pub fn setup_name(version: &str) -> String {
     ASSET_TEMPLATE.replace("{version}", version)
+}
+
+/// 三位卷号的数据分卷名。
+pub fn volume_name(index: u32) -> String {
+    format!("{DATA_PREFIX}{index:03}")
+}
+
+/// 从文件名解析卷号；非 `前缀 + 3 位数字` 一律视为非分卷资产。
+fn volume_index(name: &str) -> Option<u32> {
+    let suffix = name.strip_prefix(DATA_PREFIX)?;
+    if suffix.len() != 3 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let index = suffix.parse::<u32>().ok()?;
+    if index == 0 {
+        return None;
+    }
+    Some(index)
 }
 
 pub fn normalize_version(tag: &str) -> String {
@@ -104,25 +160,102 @@ pub fn installer_args() -> Vec<&'static str> {
 
 fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
+        .user_agent(USER_AGENT)
         .timeout(timeout)
         .build()
         .context("构造 HTTP 客户端失败")
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+fn asset_sort_key(asset: &UpdateAsset) -> (u8, u32) {
+    match asset.kind {
+        AssetKind::Sums => (0, 0),
+        AssetKind::Setup => (1, 0),
+        AssetKind::Data => (2, volume_index(&asset.name).unwrap_or(0)),
+    }
 }
 
-fn find_asset<'a>(release: &'a GhRelease, version: &str) -> Result<&'a GhAsset> {
-    let expected = asset_name(version);
-    release
-        .assets
-        .iter()
-        .find(|a| a.name == expected)
-        .ok_or_else(|| anyhow!("Release 缺少资产 {expected}（单一完整包路线）"))
+/// 完整安装资产集校验：唯一 Setup、`.001..NNN` 连续、唯一 SHA256SUMS、无重复名。
+///
+/// `resolve` 与 `install` 共用同一判定，避免前端回传的资产列表被裁剪或替换。
+fn validate_set(version: &str, assets: &[UpdateAsset]) -> Result<()> {
+    for (index, asset) in assets.iter().enumerate() {
+        if assets[..index].iter().any(|prev| prev.name == asset.name) {
+            return Err(anyhow!("更新资产重复：{}", asset.name));
+        }
+    }
+
+    let wanted = setup_name(version);
+    if assets.iter().filter(|a| a.name == wanted).count() != 1 {
+        return Err(anyhow!("更新资产集缺少唯一完整安装包 {wanted}"));
+    }
+    for asset in assets {
+        if asset.name.ends_with(".exe") && asset.name != wanted {
+            return Err(anyhow!("更新资产集含非预期可执行文件 {}", asset.name));
+        }
+    }
+
+    let mut volumes: BTreeMap<u32, &str> = BTreeMap::new();
+    for asset in assets {
+        if let Some(index) = volume_index(&asset.name) {
+            volumes.insert(index, asset.name.as_str());
+        }
+    }
+    if volumes.is_empty() {
+        return Err(anyhow!("更新资产集缺少数据分卷 {DATA_PREFIX}001..NNN"));
+    }
+    for (expected, index) in (1u32..).zip(volumes.keys()) {
+        if *index != expected {
+            return Err(anyhow!(
+                "数据分卷号不连续：缺少 {}（已见卷号 {:03}）",
+                volume_name(expected),
+                index
+            ));
+        }
+    }
+    if assets.iter().filter(|a| a.name == SUMS_NAME).count() != 1 {
+        return Err(anyhow!("更新资产集缺少唯一 {SUMS_NAME}"));
+    }
+    Ok(())
 }
 
-/// 检查更新：只认精确完整 exe 名，不再回退任何增量 zip。
+/// 解析 Release：只认完整安装集，绝不回退增量 zip 或任意 exe。
+fn plan_release(release: &GhRelease) -> Result<ReleasePlan> {
+    let version = normalize_version(&release.tag_name);
+    if semver::Version::parse(&version).is_err() {
+        return Err(anyhow!("Release tag 不是合法版本号：{}", release.tag_name));
+    }
+    let wanted = setup_name(&version);
+    let mut assets = Vec::new();
+    for asset in &release.assets {
+        let kind = if asset.name == wanted {
+            AssetKind::Setup
+        } else if asset.name == SUMS_NAME {
+            AssetKind::Sums
+        } else if volume_index(&asset.name).is_some() {
+            AssetKind::Data
+        } else {
+            // 其它资产（增量 zip、逐文件 .sha256、说明文件等）一律不参与更新。
+            continue;
+        };
+        assets.push(UpdateAsset {
+            name: asset.name.clone(),
+            url: asset.browser_download_url.clone(),
+            size: asset.size,
+            kind,
+        });
+    }
+    validate_set(&version, &assets)?;
+    assets.sort_by_key(asset_sort_key);
+    let total_bytes = assets.iter().map(|a| a.size).sum();
+    Ok(ReleasePlan {
+        version,
+        changelog: release.body.clone(),
+        assets,
+        total_bytes,
+    })
+}
+
+/// 检查更新：解析完整资产集；已是最新版本时不因历史资产缺失而报错。
 pub fn check_update() -> Result<Option<UpdateInfo>> {
     let url = format!(
         "https://api.github.com/repos/{}/releases/latest",
@@ -130,116 +263,291 @@ pub fn check_update() -> Result<Option<UpdateInfo>> {
     );
     let release: GhRelease = client(API_TIMEOUT)?
         .get(&url)
-        .header("User-Agent", "subtitle-flash-updater")
-        .send()?
-        .error_for_status()?
+        .send()
+        .context("检查更新请求失败")?
+        .error_for_status()
+        .context("GitHub Release 返回错误状态")?
         .json()
         .context("解析 GitHub Release 失败")?;
 
-    let version = normalize_version(&release.tag_name);
     let current = env!("CARGO_PKG_VERSION").to_string();
-    if !is_newer(&current, &version) {
+    if !is_newer(&current, &normalize_version(&release.tag_name)) {
         return Ok(None);
     }
-    let asset = find_asset(&release, &version)?;
-    // 先克隆所需字段，避免在构造返回值时仍持有对 release 的借用。
-    let asset_name = asset.name.clone();
-    let asset_url = asset.browser_download_url.clone();
-    let asset_size = asset.size;
-
-    // GitHub 可能直接给 digest=sha256:...；否则取同 Release 的 .sha256 资产。
-    let mut digest = asset
-        .digest
-        .strip_prefix("sha256:")
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    if digest.is_empty() {
-        let checksum_name = format!("{}.sha256", asset_name);
-        if let Some(checksum) = release.assets.iter().find(|a| a.name == checksum_name) {
-            let text = client(API_TIMEOUT)?
-                .get(&checksum.browser_download_url)
-                .header("User-Agent", "subtitle-flash-updater")
-                .send()?
-                .error_for_status()?
-                .text()?;
-            digest = text
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
-        }
-    }
-    if digest.is_empty() {
-        return Err(anyhow!("Release 未提供 SHA256（{}），拒绝安装", asset_name));
-    }
-
+    let plan = plan_release(&release)?;
     Ok(Some(UpdateInfo {
-        version,
+        version: plan.version,
         current,
-        changelog: release.body,
-        url: asset_url,
-        sha256: digest,
-        size: asset_size,
-        asset_name,
+        changelog: plan.changelog,
+        assets: plan.assets,
+        total_bytes: plan.total_bytes,
     }))
 }
 
 #[tauri::command]
 pub async fn check_update_command(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
-    emit_progress(&app, "check", "正在检查更新…");
+    emit_progress(&app, "check", "正在检查更新…", None);
     tauri::async_runtime::spawn_blocking(check_update)
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
-/// 下载 → SHA256 → 事件 → 独立进程启动安装器 → 有序退出。
-#[tauri::command]
-pub async fn install_update(app: AppHandle, info: UpdateInfo) -> Result<(), String> {
-    emit_progress(&app, "download", "正在下载完整安装包…");
-    let bytes = tauri::async_runtime::spawn_blocking({
-        let url = info.url.clone();
-        move || -> Result<Vec<u8>> {
-            Ok(client(DOWNLOAD_TIMEOUT)?
-                .get(&url)
-                .header("User-Agent", "subtitle-flash-updater")
-                .send()?
-                .error_for_status()?
-                .bytes()?
-                .to_vec())
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+/// 下载根：`%LOCALAPPDATA%\Subtitle-Flash\updates`，可用 `SUBTITLE_FLASH_UPDATES_DIR` 覆盖。
+fn updates_root() -> PathBuf {
+    crate::paths::env_path(
+        "SUBTITLE_FLASH_UPDATES_DIR",
+        crate::paths::local_app_dir().join("updates"),
+    )
+}
 
-    emit_progress(&app, "verify", "正在校验 SHA256…");
-    let actual = sha256_hex(&bytes);
-    if actual != info.sha256 {
-        return Err(format!("SHA256 不匹配：expected={} actual={}", info.sha256, actual));
+fn updates_dir_with(root: &Path, version: &str) -> PathBuf {
+    root.join(version)
+}
+
+/// 单一版本目录：`...\updates\<version>`，Setup 与全部分卷必须落在同一层。
+pub fn updates_dir(version: &str) -> PathBuf {
+    updates_dir_with(&updates_root(), version)
+}
+
+/// 安装入口的最终守卫：版本号必须是 semver，资产集必须完整（拒绝路径穿越）。
+pub fn validate_install_target(version: &str, assets: &[UpdateAsset]) -> Result<()> {
+    semver::Version::parse(version).map_err(|_| anyhow!("更新版本号非法：{version}"))?;
+    validate_set(version, assets)
+}
+
+// ---------------------------------------------------------------- 落盘 ----
+
+/// 流式写入 `.part` 临时文件，成功后才原子改名为正式文件。
+///
+/// 分卷单卷可达 1.9GB，禁止整体读入内存；失败时删除临时文件，已存在的旧正式文件不受影响。
+fn persist_stream<R: Read>(source: &mut R, asset: &UpdateAsset, dir: &Path) -> Result<u64> {
+    let target = dir.join(&asset.name);
+    let temp = dir.join(format!("{}.part", asset.name));
+    let written = write_temp(source, asset, &temp).and_then(|bytes| {
+        fs::rename(&temp, &target)
+            .with_context(|| format!("原子改名 {} 失败", target.display()))?;
+        Ok(bytes)
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
+}
+
+fn write_temp<R: Read>(source: &mut R, asset: &UpdateAsset, temp: &Path) -> Result<u64> {
+    let mut file =
+        File::create(temp).with_context(|| format!("创建临时文件 {} 失败", temp.display()))?;
+    let mut written: u64 = 0;
+    let mut buffer = [0u8; STREAM_CHUNK];
+    loop {
+        let read = source.read(&mut buffer).context("读取下载流失败")?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])
+            .with_context(|| format!("写入 {} 失败", temp.display()))?;
+        written += read as u64;
+    }
+    file.flush()
+        .with_context(|| format!("刷新 {} 失败", temp.display()))?;
+    file.sync_all()
+        .with_context(|| format!("同步 {} 失败", temp.display()))?;
+    drop(file);
+    if asset.size > 0 && written != asset.size {
+        return Err(anyhow!(
+            "{} 字节数不符：期望 {}，实际 {}",
+            asset.name,
+            asset.size,
+            written
+        ));
+    }
+    Ok(written)
+}
+
+fn download_asset(
+    http: &reqwest::blocking::Client,
+    asset: &UpdateAsset,
+    dir: &Path,
+) -> Result<u64> {
+    let mut response = http
+        .get(&asset.url)
+        .send()
+        .with_context(|| format!("下载 {} 失败", asset.name))?
+        .error_for_status()
+        .with_context(|| format!("下载 {} 返回错误状态", asset.name))?;
+    persist_stream(&mut response, asset, dir)
+}
+
+fn is_managed_asset_name(name: &str) -> bool {
+    name == SUMS_NAME
+        || name.starts_with(DATA_PREFIX)
+        || (name.starts_with("Subtitle-Flash-Setup-") && name.ends_with(".exe"))
+        || name.ends_with(".part")
+}
+
+/// 版本目录只保留本次完整资产集：清掉陈旧分卷、旧版本 Setup 与残留 `.part`。
+///
+/// NSIS 安装段按 `$EXEDIR\Subtitle-Flash-Data.7z.*` 通配复制同目录全部分卷，
+/// 版本目录里多一个旧卷号就会让 7z 解压失败，所以下载前必须先按资产集裁剪。
+fn prune_stale_assets(dir: &Path, assets: &[UpdateAsset]) -> Result<()> {
+    let keep: HashSet<&str> = assets.iter().map(|a| a.name.as_str()).collect();
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("读取更新目录 {} 失败", dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("读取更新目录 {} 失败", dir.display()))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_managed_asset_name(&name) || keep.contains(name.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_file() {
+            fs::remove_file(&path)
+                .with_context(|| format!("清理陈旧更新文件 {} 失败", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn hash_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("读取 {} 失败", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; STREAM_CHUNK];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("读取 {} 失败", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn parse_sums(text: &str) -> Result<HashMap<String, String>> {
+    let mut map = HashMap::new();
+    let mut entries = 0usize;
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let hash = fields.next().unwrap_or_default();
+        let name = fields.next().unwrap_or_default().trim_start_matches('*');
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(anyhow!("{SUMS_NAME} 第 {} 行哈希格式非法", index + 1));
+        }
+        if name.is_empty() {
+            return Err(anyhow!("{SUMS_NAME} 第 {} 行缺少文件名", index + 1));
+        }
+        if let Some(previous) = map.insert(name.to_string(), hash.to_ascii_lowercase()) {
+            if !previous.eq_ignore_ascii_case(hash) {
+                return Err(anyhow!("{SUMS_NAME} 对 {name} 给出多个不同哈希"));
+            }
+        }
+        entries += 1;
+    }
+    if entries == 0 {
+        return Err(anyhow!("{SUMS_NAME} 为空或格式不符"));
+    }
+    Ok(map)
+}
+
+/// 按 SHA256SUMS 逐文件校验 Setup 与全部分卷：清单缺项、文件缺失、字节数不符、
+/// 哈希不符、清单含资产集外文件，任一命中即失败（调用方不得启动安装器）。
+fn verify_asset_set(dir: &Path, assets: &[UpdateAsset]) -> Result<usize> {
+    let sums_path = dir.join(SUMS_NAME);
+    let text = fs::read_to_string(&sums_path)
+        .with_context(|| format!("读取 {} 失败", sums_path.display()))?;
+    let sums = parse_sums(&text)?;
+
+    let mut verified = 0usize;
+    for asset in assets.iter().filter(|a| a.kind != AssetKind::Sums) {
+        let expected = sums
+            .get(&asset.name)
+            .ok_or_else(|| anyhow!("{SUMS_NAME} 未列出 {}", asset.name))?;
+        let path = dir.join(&asset.name);
+        let meta = fs::metadata(&path).map_err(|_| anyhow!("下载文件缺失：{}", asset.name))?;
+        if !meta.is_file() {
+            return Err(anyhow!("下载路径不是文件：{}", asset.name));
+        }
+        if asset.size > 0 && meta.len() != asset.size {
+            return Err(anyhow!(
+                "{} 字节数不符：期望 {}，实际 {}",
+                asset.name,
+                asset.size,
+                meta.len()
+            ));
+        }
+        let actual = hash_file(&path)?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(anyhow!(
+                "{} SHA256 不匹配：期望 {expected}，实际 {actual}",
+                asset.name
+            ));
+        }
+        verified += 1;
     }
 
-    let target = update_dir().join(&info.asset_name);
-    tauri::async_runtime::spawn_blocking({
-        let bytes = bytes.clone();
-        let target = target.clone();
-        move || -> Result<()> {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut file = fs::File::create(&target)?;
-            file.write_all(&bytes)?;
-            file.flush()?;
-            Ok(())
+    for name in sums.keys() {
+        if !assets.iter().any(|a| &a.name == name) {
+            return Err(anyhow!("{SUMS_NAME} 含资产集外文件 {name}"));
         }
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+    }
+    Ok(verified)
+}
 
-    emit_progress(&app, "install", "安装包已就绪，正在启动安装程序…");
+/// 下载完整资产集 → 逐文件校验 → 发事件 → 启动安装器 → 有序退出。
+fn install_blocking(app: &AppHandle, info: &UpdateInfo) -> Result<()> {
+    validate_install_target(&info.version, &info.assets)?;
+    let dir = updates_dir(&info.version);
+    fs::create_dir_all(&dir).with_context(|| format!("创建更新目录 {} 失败", dir.display()))?;
+    prune_stale_assets(&dir, &info.assets)?;
+    let http = client(DOWNLOAD_TIMEOUT)?;
+
+    let total = info.assets.len();
+    let announced: u64 = info.assets.iter().map(|a| a.size).sum();
+    let mut done: u64 = 0;
+    for (index, asset) in info.assets.iter().enumerate() {
+        emit_progress(
+            app,
+            "download",
+            &format!("正在下载 {}（{}/{}）", asset.name, index + 1, total),
+            None,
+        );
+        let written = download_asset(&http, asset, &dir)?;
+        done += written;
+        let ratio = if announced > 0 {
+            Some((done as f64 / announced as f64).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        emit_progress(app, "download", &format!("已下载 {}", asset.name), ratio);
+    }
+
+    emit_progress(
+        app,
+        "verify",
+        &format!("正在按 {SUMS_NAME} 校验安装包与全部分卷…"),
+        None,
+    );
+    let verified = verify_asset_set(&dir, &info.assets)?;
+    emit_progress(
+        app,
+        "verify",
+        &format!("SHA256 校验通过（{verified} 个文件）"),
+        None,
+    );
+
+    let setup = dir.join(setup_name(&info.version));
+    emit_progress(
+        app,
+        "install",
+        "安装包与数据分卷已就绪，正在启动安装程序…",
+        None,
+    );
     let _ = app.emit(
         "update-installing",
         serde_json::json!({
@@ -247,18 +555,20 @@ pub async fn install_update(app: AppHandle, info: UpdateInfo) -> Result<(), Stri
             "message": "应用即将关闭，安装程序将自动完成更新并重新启动本应用。",
         }),
     );
+    launch_installer(&setup)?;
 
-    tauri::async_runtime::spawn_blocking(move || launch_installer(&target))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-
-    // 事件已发出，安装器已独立存活；安装器负责重启，壳有序退出。
+    // 事件已发出、安装器已独立存活；将死的应用无法完成第 7 步，交给安装器。
     std::process::exit(0);
 }
 
-pub fn update_dir() -> PathBuf {
-    crate::paths::data_dir().join("updates")
+#[tauri::command]
+pub async fn install_update(app: AppHandle, info: UpdateInfo) -> Result<(), String> {
+    emit_progress(&app, "download", "正在准备下载完整安装集…", None);
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || install_blocking(&handle, &info))
+        .await
+        .map_err(|e| format!("更新任务异常：{e}"))?
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[cfg(windows)]
@@ -287,6 +597,52 @@ pub fn launch_installer(exe: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn sha256_hex(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "subtitle-flash-updater-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn release(tag: &str, names: &[&str]) -> GhRelease {
+        let assets: Vec<String> = names
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"{{"name":"{name}","browser_download_url":"https://example.invalid/{name}","size":10}}"#
+                )
+            })
+            .collect();
+        let json = format!(
+            r#"{{"tag_name":"{tag}","body":"notes","assets":[{}]}}"#,
+            assets.join(",")
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn sums_text(entries: &[(&str, &str)]) -> String {
+        entries
+            .iter()
+            .map(|(name, hash)| format!("{hash}  {name}\n"))
+            .collect()
+    }
+
+    fn asset(name: &str, kind: AssetKind) -> UpdateAsset {
+        UpdateAsset {
+            name: name.to_string(),
+            url: format!("https://example.invalid/{name}"),
+            size: 0,
+            kind,
+        }
+    }
+
     #[test]
     fn installer_args_are_silent_and_relaunch() {
         assert_eq!(installer_args(), vec!["/S", "/RELAUNCH"]);
@@ -294,8 +650,9 @@ mod tests {
 
     #[test]
     fn asset_name_is_single_full_installer() {
-        assert_eq!(asset_name("0.2.0"), "Subtitle-Flash-Setup-v0.2.0.exe");
-        assert!(!ASSET_TEMPLATE.contains("zip"));
+        assert_eq!(setup_name("0.2.0"), "Subtitle-Flash-Setup-v0.2.0.exe");
+        assert_eq!(volume_name(1), "Subtitle-Flash-Data.7z.001");
+        assert!(!ASSET_TEMPLATE.contains(".zip"));
     }
 
     #[test]
@@ -310,5 +667,271 @@ mod tests {
     fn repo_slug_default_is_family_owner() {
         assert_eq!(DEFAULT_REPO, "ReSerendipity/Subtitle-Flash");
         assert!(repo_slug().contains('/'));
+    }
+
+    #[test]
+    fn updates_dir_is_version_scoped() {
+        let root = PathBuf::from(r"C:\Users\demo\AppData\Local\Subtitle-Flash\updates");
+        assert_eq!(updates_dir_with(&root, "0.2.0"), root.join("0.2.0"));
+    }
+
+    #[test]
+    fn plan_accepts_complete_asset_set_and_ignores_other_assets() {
+        let plan = plan_release(&release(
+            "v0.2.0",
+            &[
+                "app-v0.2.0.zip",
+                "Subtitle-Flash-Data.7z.002",
+                "Subtitle-Flash-Setup-v0.2.0.exe.sha256",
+                "Subtitle-Flash-Setup-v0.2.0.exe",
+                "SHA256SUMS",
+                "Subtitle-Flash-Data.7z.001",
+                "Subtitle-Flash-Data.7z.003",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(plan.version, "0.2.0");
+        assert_eq!(plan.assets.len(), 5); // 清单 + Setup + 三卷，zip/.sha256 被忽略
+        assert_eq!(plan.assets[0].name, SUMS_NAME);
+        assert_eq!(plan.assets[0].kind, AssetKind::Sums);
+        assert_eq!(plan.assets[1].name, "Subtitle-Flash-Setup-v0.2.0.exe");
+        assert_eq!(plan.assets[1].kind, AssetKind::Setup);
+        assert_eq!(plan.assets[2].name, "Subtitle-Flash-Data.7z.001");
+        assert_eq!(plan.assets[4].name, "Subtitle-Flash-Data.7z.003");
+        assert_eq!(plan.total_bytes, 50);
+        assert!(plan.assets.iter().all(|a| !a.name.ends_with(".zip")));
+    }
+
+    #[test]
+    fn plan_rejects_missing_setup() {
+        let release = release(
+            "v0.2.0",
+            &[
+                "Subtitle-Flash-Data.7z.001",
+                "Subtitle-Flash-Data.7z.002",
+                SUMS_NAME,
+            ],
+        );
+        assert!(plan_release(&release).is_err());
+    }
+
+    #[test]
+    fn plan_rejects_missing_first_volume() {
+        let release = release(
+            "v0.2.0",
+            &[
+                "Subtitle-Flash-Setup-v0.2.0.exe",
+                "Subtitle-Flash-Data.7z.002",
+                "Subtitle-Flash-Data.7z.003",
+                SUMS_NAME,
+            ],
+        );
+        assert!(plan_release(&release).is_err());
+    }
+
+    #[test]
+    fn plan_rejects_discontinuous_volumes() {
+        let release = release(
+            "v0.2.0",
+            &[
+                "Subtitle-Flash-Setup-v0.2.0.exe",
+                "Subtitle-Flash-Data.7z.001",
+                "Subtitle-Flash-Data.7z.003",
+                SUMS_NAME,
+            ],
+        );
+        assert!(plan_release(&release).is_err());
+    }
+
+    #[test]
+    fn plan_rejects_missing_checksums() {
+        let release = release(
+            "v0.2.0",
+            &[
+                "Subtitle-Flash-Setup-v0.2.0.exe",
+                "Subtitle-Flash-Data.7z.001",
+                "Subtitle-Flash-Data.7z.002",
+            ],
+        );
+        assert!(plan_release(&release).is_err());
+    }
+
+    #[test]
+    fn plan_rejects_duplicate_setup_or_bad_tag() {
+        let duplicate = release(
+            "v0.2.0",
+            &[
+                "Subtitle-Flash-Setup-v0.2.0.exe",
+                "Subtitle-Flash-Setup-v0.2.0.exe",
+                "Subtitle-Flash-Data.7z.001",
+                SUMS_NAME,
+            ],
+        );
+        assert!(plan_release(&duplicate).is_err());
+
+        let bad_tag = release(
+            "vlatest",
+            &[
+                "Subtitle-Flash-Setup-vlatest.exe",
+                "Subtitle-Flash-Data.7z.001",
+                SUMS_NAME,
+            ],
+        );
+        assert!(plan_release(&bad_tag).is_err());
+    }
+
+    #[test]
+    fn install_target_rejects_traversal_and_extra_executables() {
+        let valid = vec![
+            asset(SUMS_NAME, AssetKind::Sums),
+            asset("Subtitle-Flash-Setup-v0.2.0.exe", AssetKind::Setup),
+            asset("Subtitle-Flash-Data.7z.001", AssetKind::Data),
+        ];
+        assert!(validate_install_target("../../evil", &valid).is_err());
+        assert!(validate_install_target("0.2.0", &valid).is_ok());
+
+        let mut extra = valid.clone();
+        extra.push(asset("Other-App.exe", AssetKind::Setup));
+        assert!(validate_install_target("0.2.0", &extra).is_err());
+    }
+
+    #[test]
+    fn checksums_require_every_asset_and_matching_hash() {
+        let dir = temp_dir("sums");
+        let setup = asset("Subtitle-Flash-Setup-v0.2.0.exe", AssetKind::Setup);
+        let vol1 = asset("Subtitle-Flash-Data.7z.001", AssetKind::Data);
+        let vol2 = asset("Subtitle-Flash-Data.7z.002", AssetKind::Data);
+        let assets = vec![
+            asset(SUMS_NAME, AssetKind::Sums),
+            setup.clone(),
+            vol1.clone(),
+            vol2.clone(),
+        ];
+
+        fs::write(dir.join(&setup.name), b"setup-bytes").unwrap();
+        fs::write(dir.join(&vol1.name), b"volume-one").unwrap();
+        fs::write(dir.join(&vol2.name), b"volume-two").unwrap();
+        fs::write(
+            dir.join(SUMS_NAME),
+            sums_text(&[
+                (&setup.name, &sha256_hex(b"setup-bytes")),
+                (&vol1.name, &sha256_hex(b"volume-one")),
+                (&vol2.name, &sha256_hex(b"volume-two")),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(verify_asset_set(&dir, &assets).unwrap(), 3);
+
+        // 清单漏掉 002：缺项即失败，不得启动安装器
+        fs::write(
+            dir.join(SUMS_NAME),
+            sums_text(&[
+                (&setup.name, &sha256_hex(b"setup-bytes")),
+                (&vol1.name, &sha256_hex(b"volume-one")),
+            ]),
+        )
+        .unwrap();
+        assert!(verify_asset_set(&dir, &assets).is_err());
+
+        // 哈希不符
+        let wrong = "0".repeat(64);
+        fs::write(
+            dir.join(SUMS_NAME),
+            sums_text(&[
+                (&setup.name, &sha256_hex(b"setup-bytes")),
+                (&vol1.name, &wrong),
+                (&vol2.name, &sha256_hex(b"volume-two")),
+            ]),
+        )
+        .unwrap();
+        assert!(verify_asset_set(&dir, &assets).is_err());
+
+        // 文件缺失（清单仍列 001/002）
+        fs::remove_file(dir.join(&vol2.name)).unwrap();
+        fs::write(
+            dir.join(SUMS_NAME),
+            sums_text(&[
+                (&setup.name, &sha256_hex(b"setup-bytes")),
+                (&vol1.name, &sha256_hex(b"volume-one")),
+                (&vol2.name, &sha256_hex(b"volume-two")),
+            ]),
+        )
+        .unwrap();
+        assert!(verify_asset_set(&dir, &assets).is_err());
+        fs::write(dir.join(&vol2.name), b"volume-two").unwrap();
+
+        // 字节数不符
+        let mut sized = assets.clone();
+        sized[1].size = 9999;
+        assert!(verify_asset_set(&dir, &sized).is_err());
+
+        // 清单含资产集外文件
+        fs::write(
+            dir.join(SUMS_NAME),
+            sums_text(&[
+                (&setup.name, &sha256_hex(b"setup-bytes")),
+                (&vol1.name, &sha256_hex(b"volume-one")),
+                (&vol2.name, &sha256_hex(b"volume-two")),
+                ("notes.txt", &sha256_hex(b"nope")),
+            ]),
+        )
+        .unwrap();
+        assert!(verify_asset_set(&dir, &assets).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_stream_writes_temp_then_renames() {
+        let dir = temp_dir("stream");
+        let target = asset("Subtitle-Flash-Data.7z.001", AssetKind::Data);
+        let payload = vec![7u8; STREAM_CHUNK * 3 + 5];
+        let mut cursor = std::io::Cursor::new(payload.clone());
+        let written = persist_stream(&mut cursor, &target, &dir).unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert!(dir.join(&target.name).is_file());
+        assert!(!dir.join(format!("{}.part", target.name)).exists());
+        assert_eq!(fs::read(dir.join(&target.name)).unwrap(), payload);
+
+        // 大小不符：拒绝、删临时文件、旧正式文件不被破坏
+        let mut bad = target.clone();
+        bad.size = 1000;
+        let mut short = std::io::Cursor::new(vec![1u8; 10]);
+        assert!(persist_stream(&mut short, &bad, &dir).is_err());
+        assert!(!dir.join(format!("{}.part", bad.name)).exists());
+        assert_eq!(fs::read(dir.join(&bad.name)).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_version_assets_are_pruned_before_download() {
+        let dir = temp_dir("prune");
+        let assets = vec![
+            asset(SUMS_NAME, AssetKind::Sums),
+            asset("Subtitle-Flash-Setup-v0.2.0.exe", AssetKind::Setup),
+            asset("Subtitle-Flash-Data.7z.001", AssetKind::Data),
+            asset("Subtitle-Flash-Data.7z.002", AssetKind::Data),
+        ];
+        for name in [
+            "Subtitle-Flash-Data.7z.001",
+            "Subtitle-Flash-Data.7z.002",
+            "Subtitle-Flash-Data.7z.003",
+            "Subtitle-Flash-Setup-v0.1.0.exe",
+            "Subtitle-Flash-Data.7z.001.part",
+            "notes.txt",
+        ] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        prune_stale_assets(&dir, &assets).unwrap();
+
+        assert!(dir.join("Subtitle-Flash-Data.7z.001").is_file());
+        assert!(dir.join("Subtitle-Flash-Data.7z.002").is_file());
+        assert!(!dir.join("Subtitle-Flash-Data.7z.003").exists());
+        assert!(!dir.join("Subtitle-Flash-Setup-v0.1.0.exe").exists());
+        assert!(!dir.join("Subtitle-Flash-Data.7z.001.part").exists());
+        assert!(dir.join("notes.txt").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

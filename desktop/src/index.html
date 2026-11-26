@@ -120,6 +120,16 @@
       })[ch]);
     }
 
+    function formatBytes(value) {
+      const n = Number(value);
+      if (!Number.isFinite(n) || n <= 0) return "未知大小";
+      const units = ["B", "KB", "MB", "GB", "TB"];
+      let size = n;
+      let unit = 0;
+      while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit += 1; }
+      return (unit === 0 ? size.toFixed(0) : size.toFixed(1)) + " " + units[unit];
+    }
+
     function render(snap) {
       if (!snap) return;
       if (snap.message) $("statusText").textContent = snap.message;
@@ -189,11 +199,15 @@
         }
       });
 
-      // 自更新：官网与「检查更新」拿到同一个完整安装包；安装器装完自动重启。
+      // 自更新：官网与「检查更新」拿到同一套完整安装集
+      // （Setup + 全部数据分卷 + SHA256SUMS）；逐文件校验通过才启动安装器，装完自动重启。
       await bridge.listen("update-progress", (event) => {
         const p = event.payload || {};
         $("updateBox").hidden = false;
-        $("updateText").textContent = (p.message || "更新进行中…");
+        const percent = typeof p.ratio === "number"
+          ? "（" + Math.round(p.ratio * 100) + "%）"
+          : "";
+        $("updateText").textContent = (p.message || "更新进行中…") + percent;
       });
       await bridge.listen("update-installing", (event) => {
         const p = event.payload || {};
@@ -212,9 +226,18 @@
             $("updateText").textContent = "已是最新版本。";
             return;
           }
+          const assets = Array.isArray(info.assets) ? info.assets : [];
+          const volumes = assets.filter((a) => a.kind === "data").length;
+          const setupAsset = assets.find((a) => a.kind === "setup");
+          const assetList = assets
+            .map((a) => "· " + a.name + "  " + formatBytes(a.size))
+            .join("\n");
           $("updateText").innerHTML =
             "发现新版本 <b>v" + escapeHtml(info.version) + "</b>（当前 v" + escapeHtml(info.current) + "）" +
+            "<br>完整安装集：" + escapeHtml(setupAsset ? setupAsset.name : "Setup") +
+            " + " + volumes + " 个数据分卷 + SHA256SUMS，共 " + escapeHtml(formatBytes(info.total_bytes)) +
             '<br><button id="doUpdate" style="margin-top:10px">下载并安装（自动重启）</button>' +
+            '<pre style="white-space:pre-wrap;font-size:12px;color:#93a4b1">' + escapeHtml(assetList) + "</pre>" +
             '<pre style="white-space:pre-wrap;font-size:12px;color:#93a4b1">' + escapeHtml(info.changelog) + "</pre>";
           $("doUpdate").addEventListener("click", async () => {
             $("doUpdate").disabled = true;
@@ -222,11 +245,12 @@
               await bridge.invoke("install_update", { info: info });
             } catch (err) {
               $("updateText").textContent = "更新失败：" + err;
+              $("doUpdate").disabled = false;
             }
           });
         } catch (err) {
           $("updateText").textContent = "检查更新失败：" + err +
-            "（离线环境可到官网下载完整安装包）";
+            "（离线环境可到官网下载完整安装包与全部分卷）";
         }
       });
     }
