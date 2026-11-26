@@ -77,3 +77,27 @@ def test_ci_workflow_covers_full_relaunch_chain() -> None:
     assert "--repo \"${{ github.repository }}\"" in wf
     assert "actions/checkout@v4" in wf
     assert "Subtitle-Flash-Data.7z.*" in wf, "外置数据分卷必须与 Setup 同目录"
+    assert '"SHA256SUMS"' in wf, "CI 必须单独下载校验清单（不以 Subtitle-Flash 开头）"
+    assert "Get-FileHash" in wf, "CI 必须逐文件校验 Setup 与全部分卷"
+    assert "数据分卷不连续" in wf, "缺卷/断号必须在实装前失败"
+    assert "Assert complete asset set and verify every SHA256" in wf
+
+
+def test_updater_requires_complete_asset_set() -> None:
+    updater = _read("desktop/src-tauri/src/updater.rs")
+    assert 'pub const DATA_PREFIX: &str = "Subtitle-Flash-Data.7z.";' in updater
+    assert 'pub const SUMS_NAME: &str = "SHA256SUMS";' in updater
+    assert "fn validate_set(" in updater, "完整资产集判定必须可在 install 侧复用"
+    assert "fn verify_asset_set(" in updater, "必须按 SHA256SUMS 逐文件校验"
+    assert "fn persist_stream" in updater
+    assert "fs::rename(&temp, &target)" in updater, "分卷必须先写 .part 再原子改名"
+    assert ".bytes()?" not in updater and ".to_vec()" not in updater, "禁止把 2GB 分卷整体读入内存"
+    assert '.join("updates")' in updater, "下载目录必须落在 <App>\\updates 并按版本分目录"
+
+
+def test_frontend_carries_asset_list_to_install_command() -> None:
+    page = _read("desktop/src/index.html")
+    assert 'a.kind === "data"' in page
+    assert "info.assets" in page, "前端必须展示完整资产集（Setup + 分卷 + 清单）"
+    assert "formatBytes" in page
+    assert 'bridge.invoke("install_update", { info: info })' in page
