@@ -86,9 +86,14 @@ Aligner 每次对齐仍加载并释放，未宣称这部分提速。
 ### D5：更新路线 = 单一完整包
 
 - 现状**没有第二条路线**（无 updater 插件、无增量资产、无检查更新 UI），因此不是"删旧路线"，而是"直接建单一路线"。
-- 官网下载与客户端检查更新都指向同一个 `Subtitle-Flash-Setup-v{version}.exe`（与外置数据分卷同目录）。
+- 官网下载与客户端检查更新取同一套完整资产集：唯一 `Subtitle-Flash-Setup-v{version}.exe`
+  + `Subtitle-Flash-Data.7z.001..NNN` + `SHA256SUMS`（三者同 Release 发布，Setup 与分卷同目录使用）。
 - 权重不入包（1.8 GB × 2）；按应用内下载管理器口径，`docs/RELEASE_PROFILE.md` 写清契约。维护成本 > 流量成本，不为省流量引入双路线。
-- 自更新七步的第 7 步由 NSIS 承担：Rust 追加 `/S /RELAUNCH` 启动安装器 → 发 `update-installing` 事件 → 有序退出 → 安装段末尾 `Exec` 拉起主程序。
+- 自更新七步的第 7 步由 NSIS 承担：Rust 下载完整资产集并逐文件校验 → 追加 `/S /RELAUNCH` 启动安装器 → 发 `update-installing` 事件 → 有序退出 → 安装段末尾 `Exec` 拉起主程序。
+- R5 修正（2026-11-27）：客户端此前只取 Setup，缺数据分卷会被 NSIS 直接 Abort。现改为完整资产集：
+  缺 Setup / 缺 `.001` / 卷号不连续 / 缺 `SHA256SUMS` 显式失败；全部资产流式落盘
+  `%LOCALAPPDATA%\Subtitle-Flash\updates\<version>` 并按清单校验后才启动安装器；
+  CI `verify-relaunch.yml` 同步下载全部分卷并全量校验哈希。
 - 三层验收：L1 `tests/test_update_contract.py` 全过；L2 本机 makensis 3.10 实编译主安装器
   退出码 0 无警告，另用最小 NSIS 探针 `/S /RELAUNCH` 实跑后标记文件生成（安装器退出码 0）；
   L3 `.github/workflows/verify-relaunch.yml` 已就绪但**未跑**——本机无真实 Release 资产/tag，

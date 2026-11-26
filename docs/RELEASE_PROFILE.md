@@ -100,17 +100,21 @@
 
 ## 7. 更新路线（单一完整包）
 
-- 官网下载与客户端「检查更新」指向同一个 `Subtitle-Flash-Setup-v<version>.exe`
-  （与 `Subtitle-Flash-Data.7z.001..NNN` 同目录）。权重不随包，安装后按 `docs/MODELS.md`
+- 完整安装资产集：唯一 `Subtitle-Flash-Setup-v<version>.exe` + `Subtitle-Flash-Data.7z.001..NNN`
+  + `SHA256SUMS`，必须同版本、同 Release 发布。权重不随包，安装后按 `docs/MODELS.md`
   放置到 `%LOCALAPPDATA%\Subtitle-Flash\models`。
 - Rust 侧 `desktop/src-tauri/src/updater.rs`：查 GitHub Release（仓库可用
   `SUBTITLE_FLASH_UPDATE_REPO=owner/repo` 覆盖，默认 `ReSerendipity/Subtitle-Flash`），
-  只认精确完整 exe 资产；下载 + SHA256 校验（资产 `digest` 或同名 `.sha256`）；
-  发 `update-progress` / `update-installing` → 有序 `exit(0)` → 安装器接管。
+  只认上述精确资产集（缺 Setup / 缺 `.001` / 卷号不连续 / 缺 `SHA256SUMS` 均显式失败，
+  不回退增量 zip 或任意 exe）；全部资产流式下载到 `%LOCALAPPDATA%\Subtitle-Flash\updates\<version>`
+  （先写 `.part`，成功后原子改名），再按 `SHA256SUMS` 逐文件校验 Setup 与全部分卷，
+  任一缺失或哈希不符即失败且不启动安装器；校验通过才发 `update-progress` / `update-installing`
+  → 有序 `exit(0)` → 安装器接管。
 - 自写 NSIS 不认 Tauri 的 `/ARGS`：安装段末尾检测 `$CMDLINE` 中的 `/RELAUNCH`，
   `Exec '"$INSTDIR\Subtitle-Flash.exe"'` 完成第 7 步自动重启。
 - **无第二条路线**：不引入 `tauri-plugin-updater`，不维护增量 zip / 原子换载 / 回滚产线。
-- 验收三层：L1 `tests/test_update_contract.py`；L2 最小 NSIS 探针（本机 makensis 3.10，
-  `/S /RELAUNCH` 后标记文件生成）；L3 `.github/workflows/verify-relaunch.yml`
-  （`workflow_dispatch` 输入 tag，需真实 Release 资产，本机无 Release 时不声称已跑）。
+- 验收三层：L1 `tests/test_update_contract.py`（静态契约含完整资产集）；L2 最小 NSIS 探针（本机
+  makensis 3.10，`/S /RELAUNCH` 后标记文件生成）；L3 `.github/workflows/verify-relaunch.yml`
+  （`workflow_dispatch` 输入 tag，下载 Setup + 全部分卷 + SHA256SUMS 并逐文件校验后实装；
+  本机无真实 Release 资产时不声称已跑）。
 - 用词：新用户是「全新安装」，老用户重复运行安装包才是「覆盖安装」；Release 历史资产默认不动。
