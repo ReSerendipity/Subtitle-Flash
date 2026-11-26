@@ -93,6 +93,8 @@ def test_updater_requires_complete_asset_set() -> None:
     assert "fs::rename(&temp, &target)" in updater, "分卷必须先写 .part 再原子改名"
     assert ".bytes()?" not in updater and ".to_vec()" not in updater, "禁止把 2GB 分卷整体读入内存"
     assert '.join("updates")' in updater, "下载目录必须落在 <App>\\updates 并按版本分目录"
+    assert 'starts_with("https://")' in updater, "前端回传与 Release 的资产 URL 必须限 https"
+    assert "未知资产" in updater, "资产集外文件名必须拒绝，不能只拦额外 exe"
 
 
 def test_frontend_carries_asset_list_to_install_command() -> None:

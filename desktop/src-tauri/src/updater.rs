@@ -174,9 +174,11 @@ fn asset_sort_key(asset: &UpdateAsset) -> (u8, u32) {
     }
 }
 
-/// 完整安装资产集校验：唯一 Setup、`.001..NNN` 连续、唯一 SHA256SUMS、无重复名。
+/// 完整安装资产集校验：唯一 Setup、`.001..NNN` 连续、唯一 SHA256SUMS、无重复名、
+/// 无资产集外文件名、URL 只允许 `https://`。
 ///
-/// `resolve` 与 `install` 共用同一判定，避免前端回传的资产列表被裁剪或替换。
+/// `resolve` 与 `install` 共用同一判定，避免前端回传的资产列表被裁剪、替换或注入
+/// 明文/本地路径下载源。
 fn validate_set(version: &str, assets: &[UpdateAsset]) -> Result<()> {
     for (index, asset) in assets.iter().enumerate() {
         if assets[..index].iter().any(|prev| prev.name == asset.name) {
@@ -185,13 +187,25 @@ fn validate_set(version: &str, assets: &[UpdateAsset]) -> Result<()> {
     }
 
     let wanted = setup_name(version);
+    for asset in assets {
+        if !asset.url.starts_with("https://") {
+            return Err(anyhow!(
+                "更新资产 URL 必须为 https://：{}（{}）",
+                asset.name,
+                asset.url
+            ));
+        }
+        if asset.name == wanted || asset.name == SUMS_NAME || volume_index(&asset.name).is_some() {
+            continue;
+        }
+        return Err(anyhow!(
+            "更新资产集含未知资产 {}（只接受唯一 Setup、连续数据分卷与 {SUMS_NAME}）",
+            asset.name
+        ));
+    }
+
     if assets.iter().filter(|a| a.name == wanted).count() != 1 {
         return Err(anyhow!("更新资产集缺少唯一完整安装包 {wanted}"));
-    }
-    for asset in assets {
-        if asset.name.ends_with(".exe") && asset.name != wanted {
-            return Err(anyhow!("更新资产集含非预期可执行文件 {}", asset.name));
-        }
     }
 
     let mut volumes: BTreeMap<u32, &str> = BTreeMap::new();
@@ -793,6 +807,62 @@ mod tests {
         let mut extra = valid.clone();
         extra.push(asset("Other-App.exe", AssetKind::Setup));
         assert!(validate_install_target("0.2.0", &extra).is_err());
+    }
+
+    #[test]
+    fn validate_set_rejects_unknown_assets_and_non_https_urls() {
+        let valid = vec![
+            asset(SUMS_NAME, AssetKind::Sums),
+            asset("Subtitle-Flash-Setup-v0.2.0.exe", AssetKind::Setup),
+            asset("Subtitle-Flash-Data.7z.001", AssetKind::Data),
+            asset("Subtitle-Flash-Data.7z.002", AssetKind::Data),
+        ];
+        assert!(validate_set("0.2.0", &valid).is_ok());
+
+        // 资产集外文件名一律拒绝：说明文件、增量 zip、旧版本 Setup
+        for unknown in [
+            "notes.txt",
+            "app-v0.2.0.zip",
+            "Subtitle-Flash-Setup-v0.1.0.exe",
+        ] {
+            let mut payload = valid.clone();
+            payload.push(UpdateAsset {
+                name: unknown.to_string(),
+                url: format!("https://example.invalid/{unknown}"),
+                size: 0,
+                kind: AssetKind::Data,
+            });
+            assert!(validate_set("0.2.0", &payload).is_err(), "{unknown}");
+            assert!(
+                validate_install_target("0.2.0", &payload).is_err(),
+                "{unknown}"
+            );
+        }
+
+        // 非 https（明文 http / file / ftp）下载源一律拒绝，Setup 与分卷都要覆盖
+        for bad in [
+            "http://example.invalid/setup.exe",
+            "file:///C:/tmp/setup.exe",
+            "ftp://example.invalid/x",
+        ] {
+            for index in [1usize, 2usize] {
+                let mut payload = valid.clone();
+                payload[index].url = bad.to_string();
+                assert!(validate_set("0.2.0", &payload).is_err(), "{bad}");
+                assert!(validate_install_target("0.2.0", &payload).is_err(), "{bad}");
+            }
+        }
+
+        // Release 侧的 browser_download_url 走同一判定
+        let release: GhRelease = serde_json::from_str(
+            r#"{"tag_name":"v0.2.0","assets":[
+                {"name":"Subtitle-Flash-Setup-v0.2.0.exe","browser_download_url":"http://example.invalid/setup.exe","size":1},
+                {"name":"Subtitle-Flash-Data.7z.001","browser_download_url":"http://example.invalid/001","size":1},
+                {"name":"SHA256SUMS","browser_download_url":"http://example.invalid/sums","size":1}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(plan_release(&release).is_err());
     }
 
     #[test]
