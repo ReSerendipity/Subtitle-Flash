@@ -5,6 +5,7 @@ mod health_check;
 mod paths;
 mod port_manager;
 mod python_process;
+mod updater;
 mod window;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -476,6 +477,8 @@ fn main() {
             retry_start,
             get_startup_status,
             open_models_dir,
+            updater::check_update_command,
+            updater::install_update,
         ])
         .setup(setup)
         .build(tauri::generate_context!())

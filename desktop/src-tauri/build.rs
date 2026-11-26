@@ -9,6 +9,8 @@ fn main() {
                 "get_startup_status",
                 "retry_start",
                 "open_models_dir",
+                "check_update_command",
+                "install_update",
             ]),
         ),
     )

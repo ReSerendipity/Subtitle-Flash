@@ -88,6 +88,15 @@
       <button id="openModels" class="secondary">打开模型目录</button>
     </div>
 
+    <div class="actions" id="updateActions">
+      <button id="checkUpdate" class="secondary">检查更新</button>
+    </div>
+    <div class="status" id="updateBox" hidden>
+      <div>
+        <p id="updateText"></p>
+      </div>
+    </div>
+
     <dl class="meta">
       <div><dt>版本</dt><dd id="version">—</dd></div>
       <div><dt>模型目录</dt><dd id="models">—</dd></div>
@@ -105,6 +114,11 @@
     "use strict";
     const $ = (id) => document.getElementById(id);
     const bridge = window.__SUBTITLE_FLASH_DESKTOP__;
+    function escapeHtml(value) {
+      return String(value || "").replace(/[&<>"']/g, (ch) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      })[ch]);
+    }
 
     function render(snap) {
       if (!snap) return;
@@ -172,6 +186,47 @@
         } catch (err) {
           $("errorText").textContent = "打开目录失败：" + err;
           $("errorText").hidden = false;
+        }
+      });
+
+      // 自更新：官网与「检查更新」拿到同一个完整安装包；安装器装完自动重启。
+      await bridge.listen("update-progress", (event) => {
+        const p = event.payload || {};
+        $("updateBox").hidden = false;
+        $("updateText").textContent = (p.message || "更新进行中…");
+      });
+      await bridge.listen("update-installing", (event) => {
+        const p = event.payload || {};
+        $("updateBox").hidden = false;
+        $("updateText").innerHTML = '<b style="color:#27ae60">✓ ' +
+          escapeHtml((p && p.message) || "应用即将关闭，安装程序将自动完成更新并重新启动。") + "</b>";
+        $("updateActions").hidden = true;
+      });
+
+      $("checkUpdate").addEventListener("click", async () => {
+        $("updateBox").hidden = false;
+        $("updateText").textContent = "正在检查更新…";
+        try {
+          const info = await bridge.invoke("check_update");
+          if (!info) {
+            $("updateText").textContent = "已是最新版本。";
+            return;
+          }
+          $("updateText").innerHTML =
+            "发现新版本 <b>v" + escapeHtml(info.version) + "</b>（当前 v" + escapeHtml(info.current) + "）" +
+            '<br><button id="doUpdate" style="margin-top:10px">下载并安装（自动重启）</button>' +
+            '<pre style="white-space:pre-wrap;font-size:12px;color:#93a4b1">' + escapeHtml(info.changelog) + "</pre>";
+          $("doUpdate").addEventListener("click", async () => {
+            $("doUpdate").disabled = true;
+            try {
+              await bridge.invoke("install_update", { info: info });
+            } catch (err) {
+              $("updateText").textContent = "更新失败：" + err;
+            }
+          });
+        } catch (err) {
+          $("updateText").textContent = "检查更新失败：" + err +
+            "（离线环境可到官网下载完整安装包）";
         }
       });
     }

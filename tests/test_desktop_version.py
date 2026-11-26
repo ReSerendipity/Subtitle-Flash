@@ -51,6 +51,12 @@ def test_shell_commands_match_app_manifest() -> None:
     build_rs = (ROOT / "desktop" / "src-tauri" / "build.rs").read_text(encoding="utf-8")
     main_rs = (ROOT / "desktop" / "src-tauri" / "src" / "main.rs").read_text(encoding="utf-8")
     manifest = set(re.findall(r'"([a-z_]+)",', build_rs))
-    handler = set(re.findall(r'\n\s+(get_[a-z_]+|retry_start|open_[a-z_]+),', main_rs))
+    handler = {
+        name.removeprefix("updater::")
+        for name in re.findall(
+            r'\n\s+((?:updater::)?(?:get_[a-z_]+|retry_start|open_[a-z_]+|check_update_command|install_update)),',
+            main_rs,
+        )
+    }
     assert manifest, "build.rs 未声明命令"
     assert manifest == handler, f"manifest={manifest} handler={handler}"

@@ -65,7 +65,10 @@ $env:PYTHONPATH="src"
   `%LOCALAPPDATA%\Subtitle-Flash\models\Qwen3-*\model.safetensors`（见 `docs/MODELS.md`）。
 - 上传与日志：`%LOCALAPPDATA%\Subtitle-Flash\{data,logs}`，不写安装目录。
 - 无权重可启动，页面显示 `NOT_READY`；随包 FFmpeg 支持 MP3/MP4。
-- 发版契约（端口/健康端点/staging/安装/卸载）见 `docs/RELEASE_PROFILE.md`。
+- 启动页有「检查更新」：与官网下载同一完整安装包；点「下载并安装」后应用退出、
+  `/S /RELAUNCH` 静默安装，装完自动重启（无需手动点图标）。权重不入包，需按
+  `docs/MODELS.md` 放置；Release 资产与验收 workflow 见 `docs/RELEASE_PROFILE.md`。
+- 发版契约（端口/健康端点/staging/安装/卸载/CLI/更新）见 `docs/RELEASE_PROFILE.md`。
 
 ```powershell
 # 构建（D 盘构建根，含 cargo 门禁与隔离冒烟）

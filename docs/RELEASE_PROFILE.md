@@ -50,8 +50,8 @@
 <staging>/
 ├─ Subtitle-Flash.exe         # cargo build --release 产物（仅冒烟/打包用，不入数据卷）
 └─ app/                       # 应用根（数据卷内容）
-   ├─ scripts/desktop_launch.py scripts/download_models.py
-   ├─ src/subtitle_flash/ static/ config/ docs/
+   ├─ scripts/desktop_launch.py scripts/download_models.py scripts/installer/subtitle.cmd
+   ├─ src/subtitle_flash/ app/integrated_app/ static/ config/ docs/
    ├─ runtime/python.exe ... runtime/ffmpeg/bin/{ffmpeg,ffprobe}.exe
    └─ pyproject.toml requirements.txt README.md LICENSE NOTICE THIRD_PARTY_NOTICES
 ```
@@ -83,3 +83,34 @@
 | `upload-list.json` | 待上传清单（文件名/字节/SHA256/kind） |
 
 构建根：`D:/R5Build/Subtitle-Flash/`（`cargo-target`、`runtime`、`staging`、`dist`、`tmp`、`smoke` 全在 D 盘）。
+
+## 6. CLI 与端口文件
+
+- 产品 CLI：`app/integrated_app/{cli,cli_output,cli_service,cli_remote}.py`；安装器把
+  `%LOCALAPPDATA%\Programs\Subtitle-Flash` 追加到 HKCU `Environment\Path`（幂等 + `WM_SETTINGCHANGE`），
+  任意目录可用 `subtitle ...`；卸载时精确移除该条 Path。
+- `subtitle.cmd` 为纯 ASCII shim：用随包 `app\runtime\python.exe` 启动
+  `app\app\integrated_app\cli.py`，透传 `%*` 与 `%ERRORLEVEL%`，缺解释器/入口退出码 3。
+- CLI 任务快照：`%LOCALAPPDATA%\Subtitle-Flash\data\cli_jobs\<job_id>.json`（每命令独立进程，
+  `jobs` / `segments` / `export` 依赖它跨调用可见）。
+- 服务发现：`--server` > `SUBTITLE_CLI_SERVER` > `data\.server_port`（纯数字，由
+  `scripts/desktop_launch.py` 原子写入，优雅退出时只删本进程写入的值）；2 s 探测，
+  不可用/版本不符/端点缺失/非 JSON/超时/认证失败六类全部降级直调。
+- 强制 kill 可能留下陈旧 `.server_port`；CLI 探测失败会降级，不影响行为。
+
+## 7. 更新路线（单一完整包）
+
+- 官网下载与客户端「检查更新」指向同一个 `Subtitle-Flash-Setup-v<version>.exe`
+  （与 `Subtitle-Flash-Data.7z.001..NNN` 同目录）。权重不随包，安装后按 `docs/MODELS.md`
+  放置到 `%LOCALAPPDATA%\Subtitle-Flash\models`。
+- Rust 侧 `desktop/src-tauri/src/updater.rs`：查 GitHub Release（仓库可用
+  `SUBTITLE_FLASH_UPDATE_REPO=owner/repo` 覆盖，默认 `ReSerendipity/Subtitle-Flash`），
+  只认精确完整 exe 资产；下载 + SHA256 校验（资产 `digest` 或同名 `.sha256`）；
+  发 `update-progress` / `update-installing` → 有序 `exit(0)` → 安装器接管。
+- 自写 NSIS 不认 Tauri 的 `/ARGS`：安装段末尾检测 `$CMDLINE` 中的 `/RELAUNCH`，
+  `Exec '"$INSTDIR\Subtitle-Flash.exe"'` 完成第 7 步自动重启。
+- **无第二条路线**：不引入 `tauri-plugin-updater`，不维护增量 zip / 原子换载 / 回滚产线。
+- 验收三层：L1 `tests/test_update_contract.py`；L2 最小 NSIS 探针（本机 makensis 3.10，
+  `/S /RELAUNCH` 后标记文件生成）；L3 `.github/workflows/verify-relaunch.yml`
+  （`workflow_dispatch` 输入 tag，需真实 Release 资产，本机无 Release 时不声称已跑）。
+- 用词：新用户是「全新安装」，老用户重复运行安装包才是「覆盖安装」；Release 历史资产默认不动。

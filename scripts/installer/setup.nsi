@@ -223,6 +223,15 @@ Section "${APP_DISPLAY_NAME}" SEC_APP
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" ${APP_SIZE_KB}
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
+
+  ; ---------- 自更新第 7 步：安装完自动拉起应用 ----------
+  ; 应用内更新器以 `/S /RELAUNCH` 启动本安装包；自写 NSIS 不认 Tauri 的 /ARGS，
+  ; 因此在这里检测自定义标志并在装完后 Exec 主程序（路径含空格必须加引号）。
+  ${StrStr} $0 "$CMDLINE" "/RELAUNCH"
+  ${If} $0 != ""
+    DetailPrint "更新安装完成，正在重新启动 ${APP_DISPLAY_NAME}…"
+    Exec '"$INSTDIR\${APP_EXE}"'
+  ${EndIf}
   RMDir /r "$TOOLSDIR"
 SectionEnd
 

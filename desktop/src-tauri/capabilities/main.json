@@ -8,7 +8,9 @@
     "allow-get-app-info",
     "allow-get-startup-status",
     "allow-retry-start",
-    "allow-open-models-dir"
+    "allow-open-models-dir",
+    "allow-check-update-command",
+    "allow-install-update"
   ],
   "remote": {
     "urls": [

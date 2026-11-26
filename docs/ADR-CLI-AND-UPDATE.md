@@ -89,7 +89,10 @@ Aligner 每次对齐仍加载并释放，未宣称这部分提速。
 - 官网下载与客户端检查更新都指向同一个 `Subtitle-Flash-Setup-v{version}.exe`（与外置数据分卷同目录）。
 - 权重不入包（1.8 GB × 2）；按应用内下载管理器口径，`docs/RELEASE_PROFILE.md` 写清契约。维护成本 > 流量成本，不为省流量引入双路线。
 - 自更新七步的第 7 步由 NSIS 承担：Rust 追加 `/S /RELAUNCH` 启动安装器 → 发 `update-installing` 事件 → 有序退出 → 安装段末尾 `Exec` 拉起主程序。
-- 三层验收：L1 静态契约测试（已实现）、L2 最小 NSIS 探针（本机 makensis 可用）、L3 CI workflow（需 Release 资产，本机无 Release 时标 blocking 而非伪造）。
+- 三层验收：L1 `tests/test_update_contract.py` 全过；L2 本机 makensis 3.10 实编译主安装器
+  退出码 0 无警告，另用最小 NSIS 探针 `/S /RELAUNCH` 实跑后标记文件生成（安装器退出码 0）；
+  L3 `.github/workflows/verify-relaunch.yml` 已就绪但**未跑**——本机无真实 Release 资产/tag，
+  按纪律标为待办而非声称通过。
 
 ### D6：引擎阻塞修复
 
