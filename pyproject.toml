@@ -26,6 +26,9 @@ dependencies = [
     "soynlp==0.0.493",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.17", "mypy>=1.10", "httpx>=0.27", "pre-commit>=3"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
@@ -34,3 +37,22 @@ testpaths = ["tests"]
 markers = [
     "real: 真实 Qwen 权重推理测试（需本地已下载权重，设置 SUBTITLE_FLASH_REAL=1 才运行）",
 ]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = [".venv", "backups", "models", "results", "data"]
+
+[tool.ruff.lint]
+# 最小门禁：沿用 ruff 经典默认集，不把存量测试的一次性改写成全量风格迁移
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+"app/integrated_app/cli.py" = ["E402"]
+"app/integrated_app/cli_service.py" = ["E402"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+follow_imports = "skip"
+exclude = ["^tests/", "backups/", "\\.venv/"]

@@ -75,6 +75,36 @@ Start-Process .\dist\Subtitle-Flash-Setup-v0.1.0.exe -ArgumentList '/S' -Wait
 Start-Process "$env:LOCALAPPDATA\Programs\Subtitle-Flash\uninstall.exe" -ArgumentList '/S' -Wait
 ```
 
+## 产品 CLI（`subtitle`）
+
+人 / AI agent 可稳定调用的命令行入口，与浏览器验收脚本（`scripts/*.py`）不是一回事。
+
+```powershell
+# 开发态：源码直跑
+.\.venv\Scripts\python.exe app\integrated_app\cli.py --help
+.\.venv\Scripts\python.exe app\integrated_app\cli.py transcribe -i assets\samples\zh_16k.wav `
+  --engine fake --no-remote --json
+
+# 安装态：桌面安装包把 <InstallDir> 加入当前用户 PATH，任意目录可用
+subtitle models list --json
+subtitle jobs list --json
+subtitle export <job_id> -f srt -o results\
+```
+
+- 子命令：`transcribe` / `jobs`(list|show|cancel) / `segments edit` / `export` /
+  `batch` / `models`(list|show) / `engines` / `model`(info|load) / `download models` /
+  `serve` / `system`(status|config) / `config show`。
+- 输出：`--json` 可写在任意位置，stdout 只有严格 JSON（依赖库 import 期 print 被隔离到 stderr）；
+  人读模式输出 `[OK] / [ERROR]`。退出码：0 成功 / 1 运行时错误 / 2 用法错误 / 3 未就绪。
+- 跨进程：CLI 每命令独立进程，任务快照落 `data/cli_jobs/<id>.json`，
+  因此 `jobs` / `segments` / `export` 可在后续调用中继续操作同一任务。
+- 常驻复用：显式 `--server http://127.0.0.1:<port>` 或环境变量 `SUBTITLE_CLI_SERVER`
+  走 HTTP 复用已运行服务；`--no-remote` 强制直调。ASR 模型常驻得到复用，
+  ForcedAligner 仍每次对齐加载后释放，这部分不宣称提速。
+- 缺权重 / 缺 FFmpeg 返回退出码 3 并附修复指引；`--engine fake` 仅用于契约验证，不产出真实字幕。
+
+完整决策与收益面见 `docs/ADR-CLI-AND-UPDATE.md`。
+
 ## 测试
 
 ```powershell

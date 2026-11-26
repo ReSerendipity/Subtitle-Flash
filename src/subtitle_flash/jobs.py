@@ -8,10 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-import numpy as np
 
 from .audio import AudioError, chunk_audio, decode_to_mono_16k, probe
-from .engine import ENGINE_STATE_ERROR, Transcriber
+from .engine import Transcriber
 from .formats import Segment, Word, group_words_into_segments
 
 STATUS_PENDING = "PENDING"

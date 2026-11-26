@@ -1,6 +1,5 @@
 """状态回归：无权重时 UI/引擎必须呈 NOT_READY（含 NOT_READY -> LOADING -> ERROR）。"""
 import json
-import os
 from pathlib import Path
 
 import pytest

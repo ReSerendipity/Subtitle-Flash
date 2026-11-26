@@ -1,5 +1,4 @@
 """配置与权重路径回归测试：确保 ROOT 指向项目根，而不是 src/。"""
-import json
 from pathlib import Path
 
 from subtitle_flash import engine, server

@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 
 from subtitle_flash.audio import (
-    AudioError,
     EmptyAudioError,
     FfmpegMissingError,
     UnsupportedFormatError,

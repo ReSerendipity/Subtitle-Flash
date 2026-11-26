@@ -6,16 +6,16 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__
-from .audio import SUPPORTED_EXTENSIONS, FfmpegMissingError, UnsupportedFormatError, find_ffmpeg
+from .audio import SUPPORTED_EXTENSIONS, find_ffmpeg
 from .engine import ModelCatalog, build_engine, models_root
 from .formats import to_json, to_srt, to_txt, to_vtt
 from .jobs import STATUS_DONE, JobRunner
