@@ -141,7 +141,7 @@ if ($SkipRuntime) {
 # 字节码缓存不进入安装包：安装目录必须保持只读，包内也不得携带 __pycache__/*.pyc。
 $cacheDirs = @(Get-ChildItem -LiteralPath $appDir -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue)
 foreach ($d in $cacheDirs) { Remove-Item -LiteralPath $d.FullName -Recurse -Force }
-Get-ChildItem -LiteralPath $appDir -Recurse -File -Filter '*.pyc' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath $appDir -Recurse -File -Filter '*.pyc' -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
 
 # ------------------------------------------------------- 权重/数据零容忍 ----
 Write-Step '[校验] 权重、数据与缓存零容忍'
