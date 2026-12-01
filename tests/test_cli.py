@@ -114,7 +114,7 @@ def test_transcribe_jobs_edit_export_full_flow(cli_env: dict[str, str], tmp_path
     assert edited.returncode == 0, edited.stderr
     assert payload(edited)["data"]["segments"][0]["text"] == "人工修订文本"
 
-    for fmt in ("srt", "vtt", "txt", "json"):
+    for fmt in ("srt", "vtt", "ass", "txt", "json"):
         exp = run_cli(
             ["export", job_id, "-f", fmt, "-o", str(out_dir), "--json"],
             cli_env,
@@ -127,8 +127,43 @@ def test_transcribe_jobs_edit_export_full_flow(cli_env: dict[str, str], tmp_path
             assert "-->" in text and "人工修订文本" in text
         if fmt == "vtt":
             assert text.startswith("WEBVTT")
+        if fmt == "ass":
+            assert text.startswith("[Script Info]") and "Dialogue:" in text
         if fmt == "json":
             assert json.loads(text)["segment_count"] >= 1
+
+
+def test_export_rejects_internal_blank_lines_without_creating_files(
+    cli_env: dict[str, str], tmp_path: Path
+) -> None:
+    job_id = "blank-line-job"
+    jobs_dir = Path(cli_env["SUBTITLE_FLASH_DATA_DIR"]) / "cli_jobs"
+    jobs_dir.mkdir(parents=True)
+    snapshot = {
+        "id": job_id,
+        "status": "DONE",
+        "source_path": str(tmp_path / "clip.wav"),
+        "language": "zh",
+        "detected_language": "Chinese",
+        "duration": 1.0,
+        "segments": [
+            {"id": 1, "start": 0.0, "end": 1.0, "text": "a\n\nb", "words": []},
+        ],
+    }
+    (jobs_dir / f"{job_id}.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    out_dir = tmp_path / "exports"
+
+    for fmt in ("srt", "vtt", "ass"):
+        proc = run_cli(
+            ["export", job_id, "-f", fmt, "-o", str(out_dir), "--no-remote", "--json"],
+            cli_env,
+        )
+        assert proc.returncode == 2, (fmt, proc.stdout, proc.stderr)
+        body = payload(proc)
+        assert body["code"] == "USAGE_ERROR"
+        assert "内部空行" in body["error"]
+        assert not (out_dir / f"clip.{fmt}").exists()
+    assert not out_dir.exists(), "一致性门禁失败时不应创建输出目录或损坏文件"
 
 
 def test_batch_and_engine_listing(cli_env: dict[str, str], tmp_path: Path) -> None:
@@ -138,13 +173,106 @@ def test_batch_and_engine_listing(cli_env: dict[str, str], tmp_path: Path) -> No
     batch = run_cli(
         [
             "batch", "-i", str(WAV), "--engine", "fake", "--no-remote",
-            "-f", "srt", "-o", str(tmp_path / "batch"), "--json",
+            "-f", "all", "-o", str(tmp_path / "batch"), "--json",
         ],
         cli_env,
     )
     assert batch.returncode == 0, batch.stderr
     data = payload(batch)["data"]
     assert data["succeeded"] == 1 and data["failed"] == 0 and data["results"][0]["exports"]
+    result = data["results"][0]
+    assert result["contract_check"]["ok"] is True
+    assert {item["format"] for item in result["exports"]} == {"srt", "vtt", "ass", "txt", "json"}
+    ass_path = Path(next(item["path"] for item in result["exports"] if item["format"] == "ass"))
+    assert ass_path.read_text(encoding="utf-8").startswith("[Script Info]")
+
+
+def test_batch_all_keeps_processing_after_single_file_failure(cli_env: dict[str, str], tmp_path: Path) -> None:
+    batch = run_cli(
+        [
+            "batch", "-i", str(tmp_path / "missing.wav"), str(WAV),
+            "--engine", "fake", "--no-remote", "-f", "all",
+            "-o", str(tmp_path / "batch"), "--json",
+        ],
+        cli_env,
+    )
+    assert batch.returncode == 0, batch.stderr
+    data = payload(batch)["data"]
+    assert data["succeeded"] == 1 and data["failed"] == 1
+    assert data["results"][0]["contract_check"]["ok"] is True
+    assert data["failures"][0]["contract_check"]["ok"] is False
+
+
+def test_transcribe_timeout_requests_cancel_before_raising(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.integrated_app import cli_service as svc
+    from subtitle_flash import jobs as jobs_module
+
+    class FakeJob:
+        id = "timeout-job"
+        status = "RUNNING"
+
+    class FakeRunner:
+        def __init__(self):
+            self.job = FakeJob()
+            self.cancelled = False
+
+        def create(self, source, language, timestamps):
+            return self.job
+
+        def cancel(self, job_id):
+            assert job_id == self.job.id
+            self.cancelled = True
+            self.job.status = "CANCELLED"
+            return True
+
+    runner = FakeRunner()
+    monkeypatch.setattr(svc, "_build", lambda engine, catalog: object())
+    monkeypatch.setattr(jobs_module, "JobRunner", lambda engine: runner)
+    with pytest.raises(RuntimeError, match="已请求取消") as caught:
+        svc.transcribe(str(WAV), engine="fake", timeout=0.0)
+    assert runner.cancelled is True
+    assert "native 推理完成后生效" in str(caught.value)
+    assert "立即中断" in str(caught.value)
+
+
+@pytest.mark.parametrize("status, error", [("DONE", ""), ("ERROR", "fake engine failure")])
+def test_transcribe_timeout_reports_actual_state_when_cancel_rejected(
+    monkeypatch: pytest.MonkeyPatch, status: str, error: str
+) -> None:
+    from app.integrated_app import cli_service as svc
+    from subtitle_flash import jobs as jobs_module
+
+    class FakeJob:
+        id = "timeout-terminal-job"
+        status = "RUNNING"
+        error = ""
+
+    class FakeRunner:
+        def __init__(self):
+            self.job = FakeJob()
+            self.cancel_called = False
+
+        def create(self, source, language, timestamps):
+            return self.job
+
+        def cancel(self, job_id):
+            assert job_id == self.job.id
+            self.cancel_called = True
+            self.job.status = status
+            self.job.error = error
+            return False
+
+    runner = FakeRunner()
+    monkeypatch.setattr(svc, "_build", lambda engine, catalog: object())
+    monkeypatch.setattr(jobs_module, "JobRunner", lambda engine: runner)
+    with pytest.raises(RuntimeError) as caught:
+        svc.transcribe(str(WAV), engine="fake", timeout=0.0)
+
+    message = str(caught.value)
+    assert runner.cancel_called is True
+    assert f"当前状态 {status}" in message
+    assert (error or "无错误信息") in message
+    assert "已请求取消" not in message
 
 
 def test_system_config_is_redacted(cli_env: dict[str, str]) -> None:

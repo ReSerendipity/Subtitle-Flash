@@ -32,11 +32,34 @@ from subtitle_flash.engine import (  # noqa: E402
     build_engine,
     models_root,
 )
-from subtitle_flash.formats import Segment, Word, to_json, to_srt, to_txt, to_vtt  # noqa: E402
+from subtitle_flash.formats import (  # noqa: E402
+    Segment,
+    SubtitleContractError,
+    Word,
+    to_ass,
+    to_json,
+    to_srt,
+    to_txt,
+    to_vtt,
+    validate_export_consistency,
+    validate_subtitle_contract,
+)
 from subtitle_flash.jobs import STATUS_DONE  # noqa: E402
 
 STATUS_ERROR = "ERROR"
 STATUS_CANCELLED = "CANCELLED"
+SUBTITLE_FORMATS = ("srt", "vtt", "ass", "txt", "json")
+
+
+def expand_formats(formats: Iterable[str]) -> list[str]:
+    """展开 batch 的 all，并按固定顺序去重。"""
+    requested = [str(fmt).lower() for fmt in formats]
+    selected = SUBTITLE_FORMATS if "all" in requested else requested
+    unknown = [fmt for fmt in selected if fmt not in SUBTITLE_FORMATS]
+    if unknown:
+        raise ValueError("fmt 必须是 srt/vtt/ass/txt/json/all")
+    return [fmt for fmt in SUBTITLE_FORMATS if fmt in selected]
+
 
 ENGINES = available_engines()  # 分派表单一事实源，禁止在 CLI 里另立一份
 
@@ -143,7 +166,15 @@ def transcribe(
     deadline = time.time() + timeout
     while job.status not in (STATUS_DONE, STATUS_ERROR, STATUS_CANCELLED):
         if time.time() > deadline:
-            raise RuntimeError(f"任务 {job.id} 超时（{timeout:.0f}s）")
+            if runner.cancel(job.id):
+                raise RuntimeError(
+                    f"任务 {job.id} 超时（{timeout:.0f}s）；已请求取消，"
+                    "当前 native 推理完成后生效，超时不表示推理已被立即中断"
+                )
+            raise RuntimeError(
+                f"任务 {job.id} 超时（{timeout:.0f}s）；当前状态 {job.status}："
+                f"{job.error or '无错误信息'}"
+            )
         time.sleep(0.05)
 
     snapshot = _snapshot_from_job(job, source)
@@ -232,16 +263,26 @@ def _segments_from_snapshot(snap: dict) -> list[Segment]:
 
 def export(job_id: str, fmt: str = "srt", output_dir: str = "output") -> dict:
     fmt = fmt.lower()
-    if fmt not in ("srt", "vtt", "txt", "json"):
-        raise ValueError("fmt 必须是 srt/vtt/txt/json")
+    if fmt not in SUBTITLE_FORMATS:
+        raise ValueError("fmt 必须是 srt/vtt/ass/txt/json")
     snap = _load_snapshot(job_id)
     if snap.get("status") != STATUS_DONE:
         raise RuntimeError(f"任务 {job_id} 尚未完成，无法导出（status={snap.get('status')}）")
-    segs = _segments_from_snapshot(snap)
+    try:
+        segs = validate_subtitle_contract(_segments_from_snapshot(snap))
+    except SubtitleContractError as exc:
+        raise ValueError(f"字幕契约校验失败：{exc}") from exc
+    if fmt in ("srt", "vtt", "ass"):
+        try:
+            validate_export_consistency(segs, (fmt,))
+        except SubtitleContractError as exc:
+            raise ValueError(f"{fmt.upper()} 导出一致性校验失败：{exc}") from exc
     if fmt == "srt":
         body = to_srt(segs)
     elif fmt == "vtt":
         body = to_vtt(segs)
+    elif fmt == "ass":
+        body = to_ass(segs)
     elif fmt == "txt":
         body = to_txt(segs)
     else:
@@ -268,24 +309,54 @@ def batch(
     formats: Iterable[str] = (),
     output_dir: str = "output",
 ) -> dict:
+    selected_formats = expand_formats(formats)
     results: list[dict] = []
     failures: list[dict] = []
     for source in inputs:
+        item: dict[str, Any] = {}
         try:
             snap = transcribe(source, language=language, timestamps=timestamps, engine=engine)
-            item: dict[str, Any] = {
+            item = {
                 "id": snap["id"],
                 "source": snap["source_path"],
                 "status": snap["status"],
             }
+            try:
+                validate_export_consistency(
+                    _segments_from_snapshot(snap), formats=("srt", "vtt", "ass")
+                )
+                item["contract_check"] = {
+                    "ok": True,
+                    "formats": ["srt", "vtt", "ass"],
+                    "reason": "",
+                }
+            except SubtitleContractError as exc:
+                check = {"ok": False, "formats": ["srt", "vtt", "ass"], "reason": str(exc)}
+                failures.append(
+                    {
+                        "source": source,
+                        "error": f"SubtitleContractError: {exc}",
+                        "contract_check": check,
+                    }
+                )
+                continue
             exports = []
-            for fmt in formats:
+            for fmt in selected_formats:
                 exports.append(export(snap["id"], fmt=fmt, output_dir=output_dir))
             if exports:
                 item["exports"] = exports
             results.append(item)
         except Exception as exc:  # noqa: BLE001 - batch 汇总失败，不让单条中断
-            failures.append({"source": source, "error": f"{type(exc).__name__}: {exc}"})
+            failures.append(
+                {
+                    "source": source,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "contract_check": item.get(
+                        "contract_check",
+                        {"ok": False, "formats": ["srt", "vtt", "ass"], "reason": "转写未完成，未执行契约校验"},
+                    ),
+                }
+            )
     return {
         "succeeded": len(results),
         "failed": len(failures),

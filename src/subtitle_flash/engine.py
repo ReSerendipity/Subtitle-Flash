@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import os
+import stat as stat_module
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +49,24 @@ class EngineError(Exception):
     pass
 
 
+class EngineCancelled(EngineError):
+    """协作取消：native 调用返回后丢弃结果，由 JobRunner 映射为 CANCELLED。"""
+
+
+CANCELLATION_MESSAGE = "取消已请求，当前推理完成后生效"
+
+
+def _sha256_file(source) -> str:
+    """哈希路径或已打开文件；传入文件句柄时不会重新打开路径。"""
+    if isinstance(source, (str, bytes, os.PathLike)):
+        with open(source, "rb") as handle:
+            return _sha256_file(handle)
+    digest = hashlib.sha256()
+    for block in iter(lambda: source.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
 @dataclass
 class ModelRecord:
     key: str
@@ -63,6 +83,27 @@ class ModelRecord:
     role: str
 
 
+def _weight_stat_signature(metadata) -> tuple:
+    """文件状态签名；旧 Windows 缺少纳秒/设备字段时使用兼容回退值。"""
+    return (
+        metadata.st_size,
+        getattr(metadata, "st_mtime_ns", int(getattr(metadata, "st_mtime", 0.0) * 1_000_000_000)),
+        getattr(metadata, "st_dev", None),
+        getattr(metadata, "st_ino", None),
+        getattr(metadata, "st_ctime_ns", int(getattr(metadata, "st_ctime", 0.0) * 1_000_000_000)),
+    )
+
+
+def _same_weight_file_identity(left, right) -> bool:
+    """比较可用的设备/Inode；Windows 的 path stat 与 fstat 的 ctime 语义可能不同。"""
+    for field in ("st_dev", "st_ino"):
+        left_value = getattr(left, field, None)
+        right_value = getattr(right, field, None)
+        if left_value is not None and right_value is not None and left_value != right_value:
+            return False
+    return True
+
+
 class ModelCatalog:
     def __init__(self, path: str = DEFAULT_CONFIG):
         with open(path, "r", encoding="utf-8") as f:
@@ -70,6 +111,8 @@ class ModelCatalog:
         self.engine = raw["engine"]
         self.inference = raw.get("inference", {})
         self.models: Dict[str, ModelRecord] = {}
+        self._weight_cache: Dict[tuple[object, ...], bool] = {}
+        self._weight_cache_lock = threading.Lock()
         for key, item in raw["models"].items():
             self.models[key] = ModelRecord(key=key, **item)
 
@@ -81,10 +124,50 @@ class ModelCatalog:
         # 相对布局统一解析到 models_root 下：models/Qwen3-ASR-0.6B -> <models_root>/Qwen3-ASR-0.6B
         return os.path.normpath(str(models_root() / configured.name))
 
-    def weight_present(self, key: str) -> bool:
+    def weight_present(self, key: str, use_cache: bool = True) -> bool:
+        """大小 + SHA256 校验；正结果按模型、期望哈希和文件身份缓存。"""
         rec = self.models[key]
-        path = os.path.join(self.local_path(key), rec.weight_file)
-        return os.path.isfile(path) and os.path.getsize(path) == rec.weight_bytes
+        path = os.path.abspath(os.path.join(self.local_path(key), rec.weight_file))
+        expected_sha256 = rec.weight_sha256.lower()
+        try:
+            metadata = os.stat(path)
+        except OSError:
+            return False
+        if not stat_module.S_ISREG(metadata.st_mode) or metadata.st_size != rec.weight_bytes:
+            return False
+        signature = _weight_stat_signature(metadata)
+        cache_key = (key, expected_sha256, path, *signature)
+        if use_cache:
+            with self._weight_cache_lock:
+                if self._weight_cache.get(cache_key) is True:
+                    return True
+        try:
+            # 路径 stat 与哈希必须绑定同一个已打开文件，避免校验 A、加载 B。
+            with open(path, "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                opened_signature = _weight_stat_signature(opened)
+                if (
+                    not stat_module.S_ISREG(opened.st_mode)
+                    or opened.st_size != rec.weight_bytes
+                    or opened_signature[:2] != signature[:2]
+                    or not _same_weight_file_identity(opened, metadata)
+                ):
+                    return False
+                valid = _sha256_file(handle).lower() == expected_sha256
+                after_hash = os.fstat(handle.fileno())
+                after_path = os.stat(path)
+                if (
+                    _weight_stat_signature(after_hash) != opened_signature
+                    or _weight_stat_signature(after_path) != signature
+                ):
+                    # 哈希期间发生替换或写入时不缓存正结果，也不放行本次加载。
+                    return False
+        except OSError:
+            return False
+        if valid and use_cache:
+            with self._weight_cache_lock:
+                self._weight_cache[cache_key] = True
+        return valid
 
     def ready(self) -> bool:
         return all(self.weight_present(k) for k in self.models)
@@ -158,6 +241,11 @@ class QwenTranscriber:
         self.state = ENGINE_STATE_NOT_READY if not catalog.ready() else ENGINE_STATE_READY
         self.error: Optional[str] = None
         self._lock = threading.Lock()
+        self.cancel_event: Optional[threading.Event] = None
+
+    def _check_cancel(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise EngineCancelled(CANCELLATION_MESSAGE)
 
     # ---- loading -----------------------------------------------------------
     def _torch_dtype(self):
@@ -174,9 +262,10 @@ class QwenTranscriber:
         with self._lock:
             if self._asr is not None:
                 return self._asr
-            if not self.catalog.weight_present("asr"):
+            self._check_cancel()
+            if not self.catalog.weight_present("asr", use_cache=False):
                 self.state = ENGINE_STATE_NOT_READY
-                raise EngineError("Qwen3-ASR-0.6B 权重不存在（NOT_READY）")
+                raise EngineError("Qwen3-ASR-0.6B 权重不存在或大小/SHA256 校验失败（NOT_READY）")
             self.state = ENGINE_STATE_LOADING
             # KPI 锚点：CLI 直调与 HTTP 复用对比时统计 "自动加载" 出现次数。
             print("[subtitle-flash] 自动加载 ASR 权重...", flush=True)
@@ -199,6 +288,9 @@ class QwenTranscriber:
             return self._asr
 
     def _load_aligner(self):
+        self._check_cancel()
+        if not self.catalog.weight_present("aligner", use_cache=False):
+            raise EngineError("Qwen3-ForcedAligner-0.6B 权重不存在或大小/SHA256 校验失败")
         from qwen_asr import Qwen3ForcedAligner
 
         return Qwen3ForcedAligner.from_pretrained(
@@ -220,8 +312,11 @@ class QwenTranscriber:
 
     # ---- inference ---------------------------------------------------------
     def transcribe_chunk(self, samples: np.ndarray, language: Optional[str]) -> tuple:
+        self._check_cancel()
         model = self.ensure_asr()
+        self._check_cancel()
         result = model.transcribe(audio=(samples, 16000), language=language)[0]
+        self._check_cancel()
         return result.text, result.language
 
     def align(self, samples: np.ndarray, text: str, language: str) -> List[Word]:
@@ -229,10 +324,13 @@ class QwenTranscriber:
         aligner = None
         try:
             aligner = self._load_aligner()
+            self._check_cancel()
             res = aligner.align(audio=(samples, 16000), text=text, language=language)
+            self._check_cancel()
             words: List[Word] = []
             for item in res[0].items:
                 words.append(Word(text=item.text, start=float(item.start_time), end=float(item.end_time)))
+            self._check_cancel()
             return words
         finally:
             # 关键：删除调用者侧最后一个引用，否则 gc 无法回收，显存不会归还。

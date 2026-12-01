@@ -65,14 +65,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_export = sub.add_parser("export", parents=[common], help="导出字幕文件")
     p_export.add_argument("job_id")
-    p_export.add_argument("-f", "--format", default="srt", choices=["srt", "vtt", "txt", "json"])
+    p_export.add_argument("-f", "--format", default="srt", choices=["srt", "vtt", "ass", "txt", "json"])
     p_export.add_argument("-o", "--output-dir", default="output")
 
     p_batch = sub.add_parser("batch", parents=[common], help="批量转写（文件列表或目录）")
     p_batch.add_argument("-i", "--input", required=True, nargs="+", help="文件或目录（可多个）")
     p_batch.add_argument("-l", "--language", default="auto", choices=["auto", "zh", "en"])
     p_batch.add_argument("--no-timestamps", action="store_true")
-    p_batch.add_argument("-f", "--format", action="append", default=[], choices=["srt", "vtt", "txt", "json"])
+    p_batch.add_argument(
+        "-f", "--format", action="append", default=[],
+        choices=["srt", "vtt", "ass", "txt", "json", "all"],
+        help="all 展开为 srt/vtt/ass/txt/json",
+    )
     p_batch.add_argument("-o", "--output-dir", default="output")
 
     p_models = sub.add_parser("models", parents=[common], help="模型清单")

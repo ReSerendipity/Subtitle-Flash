@@ -12,10 +12,12 @@
 ## 功能
 
 - 导入 WAV / MP3 / MP4 等；视频用本地 FFmpeg 提取音频，缺 FFmpeg 会明确报错。
-- 中文 / 英文转写（可选自动语种检测），输出 **SRT / VTT / TXT / JSON**；导出响应带
+- 中文 / 英文转写（可选自动语种检测），输出 **SRT / VTT / ASS / TXT / JSON**；导出响应带
   `Content-Disposition`，下载文件名保留源文件主名与正确后缀（如 `zh_16k.srt`）。
 - 时间段列表、文本编辑、点击播放定位、编辑后重新导出。
-- 长音频按 30 秒分块，显示进度，支持取消；任一分块失败即终止任务，不自动重试。
+- 长音频按 30 秒分块，显示进度，支持协作取消；分块瞬时失败默认最多重试 2 次（共 3 次尝试），
+  仅非 `AudioError` / `JobCancelled`（含引擎协作取消）的错误才重试；`JobRunner(max_retries=0)` 可关闭。
+  取消不承诺中断正在执行的 native 推理，当前调用返回后丢弃结果并生效。
 - 无权重时界面明确显示 `NOT_READY`；有权重后显示真实 `READY / LOADING / ERROR`。
 - ASR 模型按需懒加载；ForcedAligner 仅在需要时间戳时加载，推理后立即释放显存。
 
@@ -91,7 +93,8 @@ Start-Process "$env:LOCALAPPDATA\Programs\Subtitle-Flash\uninstall.exe" -Argumen
 # 安装态：桌面安装包把 <InstallDir> 加入当前用户 PATH，任意目录可用
 subtitle models list --json
 subtitle jobs list --json
-subtitle export <job_id> -f srt -o results\
+subtitle export <job_id> -f ass -o results\
+subtitle batch -i assets\samples\*.wav --engine fake -f all -o results\
 ```
 
 - 子命令：`transcribe` / `jobs`(list|show|cancel) / `segments edit` / `export` /
@@ -104,6 +107,8 @@ subtitle export <job_id> -f srt -o results\
 - 常驻复用：显式 `--server http://127.0.0.1:<port>` 或环境变量 `SUBTITLE_CLI_SERVER`
   走 HTTP 复用已运行服务；`--no-remote` 强制直调。ASR 模型常驻得到复用，
   ForcedAligner 仍每次对齐加载后释放，这部分不宣称提速。
+- 导出：`export -f` 支持 `srt/vtt/ass/txt/json`；`batch -f all` 展开为这五种格式，
+  每个成功结果附带 `contract_check`（SRT/VTT/ASS 渲染回读一致性及失败原因），单文件失败不中断整批。
 - 缺权重 / 缺 FFmpeg 返回退出码 3 并附修复指引；`--engine fake` 仅用于契约验证，不产出真实字幕。
 
 完整决策与收益面见 `docs/ADR-CLI-AND-UPDATE.md`。
@@ -115,17 +120,19 @@ subtitle export <job_id> -f srt -o results\
 $env:SUBTITLE_FLASH_REAL="1"; .\.venv\Scripts\python.exe -m pytest -q -m real   # 真实 Qwen
 ```
 
-当前：**75 passed / 2 skipped**（2 skipped 为需真实权重的标记测试）。新增契约测试全部使用
-`FakeTranscriber` 与运行时合成素材，不加载权重、不下载、不跑 GPU。
+格式、API、CLI、更新器静态契约、权重完整性与取消/重试回归均使用 `FakeTranscriber`、
+小文件模拟或静态检查；不加载真实权重、不下载、不跑 GPU。真实权重测试仍需显式环境变量开启。
 
 ### 覆盖与边界（R5-A）
 
 已由自动化测试覆盖：
 
-- **导出文件名**：SRT/VTT/TXT/JSON 均返回 `Content-Disposition: attachment`，文件名为源文件主名 +
+- **导出文件名**：SRT/VTT/ASS/TXT/JSON 均返回 `Content-Disposition: attachment`，文件名为源文件主名 +
   正确后缀；中文名用 RFC 5987 `filename*=UTF-8''…` 保留，ASCII 回退为 `subtitle.<ext>`。
-- **长音频**：95 s 合成 WAV → 4 个 30 s 分块（30/30/30/5 s），绝对时间戳叠加偏移；进度中间态
-  单调递增到 1.0；取消丢弃部分结果；分块失败（第 1/2/4 块）立即 ERROR，不重试、不提交已算分块。
+- **字幕契约**：共享排序/夹紧/去空/重编号与原始数据校验；ASS 使用厘秒时间码并安全转义文本；
+  SRT/VTT/ASS 渲染回读后核对段落数、顺序、文本和时间；CLI `batch -f all` 输出五种格式与 `contract_check`。
+- **长音频**：95 s 合成 WAV → 4 个 30 s 分块（30/30/30/5 s），绝对时间戳叠加分块及重试偏移；进度中间态
+  单调递增到 1.0；取消丢弃部分结果；瞬时失败最多重试 2 次，持续失败封顶 ERROR，`max_retries=0` 可关闭。
 - **多语种参数**：`zh → Chinese`、`en → English`、`auto → None` 的引擎入参映射；浏览器准备阶段
   校验语言下拉 `auto/zh/en` 完整、`--language` 选中值正确、文件选择与 NOT_READY 按钮禁用。
 - **视频解码**：本机 FFmpeg 现场生成 1.5 s MP4/MKV（H.264 + AAC 立体声 44.1/48 kHz），验证

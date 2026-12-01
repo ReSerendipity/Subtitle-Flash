@@ -17,7 +17,16 @@ from pydantic import BaseModel
 from . import __version__
 from .audio import SUPPORTED_EXTENSIONS, find_ffmpeg
 from .engine import ModelCatalog, build_engine, models_root
-from .formats import to_json, to_srt, to_txt, to_vtt
+from .formats import (
+    SubtitleContractError,
+    to_ass,
+    to_json,
+    to_srt,
+    to_txt,
+    to_vtt,
+    validate_export_consistency,
+    validate_subtitle_contract,
+)
 from .jobs import STATUS_DONE, JobRunner
 
 ROOT = Path(__file__).resolve().parents[2]  # src/subtitle_flash/server.py -> 项目根
@@ -37,6 +46,7 @@ UPLOAD_DIR = str(DATA_DIR / "uploads")
 EXPORT_MEDIA_TYPES = {
     "srt": "application/x-subrip; charset=utf-8",
     "vtt": "text/vtt; charset=utf-8",
+    "ass": "text/x-ssa; charset=utf-8",
     "txt": "text/plain; charset=utf-8",
     "json": "application/json",
 }
@@ -194,16 +204,27 @@ def export(job_id: str, fmt: str = "srt") -> Response:
         raise HTTPException(status_code=409, detail="任务尚未完成，无法导出")
     fmt = fmt.lower()
     if fmt not in EXPORT_MEDIA_TYPES:
-        raise HTTPException(status_code=400, detail="fmt 必须是 srt/vtt/txt/json")
+        raise HTTPException(status_code=400, detail="fmt 必须是 srt/vtt/ass/txt/json")
+    try:
+        segments = validate_subtitle_contract(job.segments)
+    except SubtitleContractError as exc:
+        raise HTTPException(status_code=422, detail=f"字幕契约校验失败：{exc}") from exc
+    if fmt in ("srt", "vtt", "ass"):
+        try:
+            validate_export_consistency(segments, (fmt,))
+        except SubtitleContractError as exc:
+            raise HTTPException(status_code=422, detail=f"{fmt.upper()} 导出一致性校验失败：{exc}") from exc
     if fmt == "srt":
-        body = to_srt(job.segments)
+        body = to_srt(segments)
     elif fmt == "vtt":
-        body = to_vtt(job.segments)
+        body = to_vtt(segments)
+    elif fmt == "ass":
+        body = to_ass(segments)
     elif fmt == "txt":
-        body = to_txt(job.segments)
+        body = to_txt(segments)
     else:
         body = to_json(
-            job.segments,
+            segments,
             source=os.path.basename(job.source),
             language=job.detected_language or job.language,
             engine=job.engine_name,

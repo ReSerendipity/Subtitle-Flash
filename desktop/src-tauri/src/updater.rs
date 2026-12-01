@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -37,6 +38,14 @@ const API_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(3600);
 const USER_AGENT: &str = "subtitle-flash-updater";
 const STREAM_CHUNK: usize = 64 * 1024;
+const MAX_REDIRECTS: usize = 5;
+const API_HOST: &str = "api.github.com";
+const API_HOSTS: &[&str] = &[API_HOST];
+const ASSET_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 
 /// 资产在完整安装集里的角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,10 +167,51 @@ pub fn installer_args() -> Vec<&'static str> {
     vec!["/S", "/RELAUNCH"]
 }
 
-fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
+fn validate_https_url(url: &reqwest::Url, allowed_hosts: &[&str]) -> Result<()> {
+    if url.scheme() != "https" {
+        return Err(anyhow!("更新 URL 必须使用 HTTPS：{url}"));
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.authority().contains('@') {
+        return Err(anyhow!("更新 URL 禁止 userinfo：{url}"));
+    }
+    if url.port_or_known_default() != Some(443) {
+        return Err(anyhow!("更新 URL 必须使用 443 端口：{url}"));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("更新 URL 缺少主机：{url}"))?;
+    if host.parse::<IpAddr>().is_ok() {
+        return Err(anyhow!("更新 URL 禁止 IP 字面量：{url}"));
+    }
+    if !allowed_hosts.contains(&host) {
+        return Err(anyhow!("更新 URL 主机不在白名单：{host}"));
+    }
+    Ok(())
+}
+
+fn validate_asset_url(asset: &UpdateAsset) -> Result<()> {
+    let url = reqwest::Url::parse(&asset.url)
+        .with_context(|| format!("更新资产 URL 非法：{}（{}）", asset.name, asset.url))?;
+    validate_https_url(&url, ASSET_HOSTS)
+        .with_context(|| format!("更新资产 URL 校验失败：{}（{}）", asset.name, asset.url))
+}
+
+fn client(
+    timeout: Duration,
+    allowed_hosts: &'static [&'static str],
+) -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() > MAX_REDIRECTS {
+                return attempt.error("更新请求重定向次数过多");
+            }
+            if let Err(error) = validate_https_url(attempt.url(), allowed_hosts) {
+                return attempt.error(error.to_string());
+            }
+            attempt.follow()
+        }))
         .build()
         .context("构造 HTTP 客户端失败")
 }
@@ -188,20 +238,27 @@ fn validate_set(version: &str, assets: &[UpdateAsset]) -> Result<()> {
 
     let wanted = setup_name(version);
     for asset in assets {
-        if !asset.url.starts_with("https://") {
+        let expected_kind = if asset.name == wanted {
+            AssetKind::Setup
+        } else if asset.name == SUMS_NAME {
+            AssetKind::Sums
+        } else if volume_index(&asset.name).is_some() {
+            AssetKind::Data
+        } else {
             return Err(anyhow!(
-                "更新资产 URL 必须为 https://：{}（{}）",
+                "更新资产集含未知资产 {}（只接受唯一 Setup、连续数据分卷与 {SUMS_NAME}）",
+                asset.name
+            ));
+        };
+        if asset.kind != expected_kind {
+            return Err(anyhow!(
+                "更新资产 kind/name 不一致：{} 标为 {:?}，应为 {:?}",
                 asset.name,
-                asset.url
+                asset.kind,
+                expected_kind
             ));
         }
-        if asset.name == wanted || asset.name == SUMS_NAME || volume_index(&asset.name).is_some() {
-            continue;
-        }
-        return Err(anyhow!(
-            "更新资产集含未知资产 {}（只接受唯一 Setup、连续数据分卷与 {SUMS_NAME}）",
-            asset.name
-        ));
+        validate_asset_url(asset)?;
     }
 
     if assets.iter().filter(|a| a.name == wanted).count() != 1 {
@@ -269,21 +326,30 @@ fn plan_release(release: &GhRelease) -> Result<ReleasePlan> {
     })
 }
 
-/// 检查更新：解析完整资产集；已是最新版本时不因历史资产缺失而报错。
-pub fn check_update() -> Result<Option<UpdateInfo>> {
-    let url = format!(
-        "https://api.github.com/repos/{}/releases/latest",
+fn api_release_url() -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(&format!(
+        "https://{API_HOST}/repos/{}/releases/latest",
         repo_slug()
-    );
-    let release: GhRelease = client(API_TIMEOUT)?
-        .get(&url)
+    ))
+    .context("构造 GitHub Release API URL 失败")?;
+    validate_https_url(&url, API_HOSTS)?;
+    Ok(url)
+}
+
+fn fetch_latest_release() -> Result<GhRelease> {
+    client(API_TIMEOUT, API_HOSTS)?
+        .get(api_release_url()?)
         .send()
         .context("检查更新请求失败")?
         .error_for_status()
         .context("GitHub Release 返回错误状态")?
         .json()
-        .context("解析 GitHub Release 失败")?;
+        .context("解析 GitHub Release 失败")
+}
 
+/// 检查更新：解析完整资产集；已是最新版本时不因历史资产缺失而报错。
+pub fn check_update() -> Result<Option<UpdateInfo>> {
+    let release = fetch_latest_release()?;
     let current = env!("CARGO_PKG_VERSION").to_string();
     if !is_newer(&current, &normalize_version(&release.tag_name)) {
         return Ok(None);
@@ -514,17 +580,27 @@ fn verify_asset_set(dir: &Path, assets: &[UpdateAsset]) -> Result<usize> {
 }
 
 /// 下载完整资产集 → 逐文件校验 → 发事件 → 启动安装器 → 有序退出。
-fn install_blocking(app: &AppHandle, info: &UpdateInfo) -> Result<()> {
-    validate_install_target(&info.version, &info.assets)?;
-    let dir = updates_dir(&info.version);
+///
+/// 前端只提供版本号；安装时重新获取可信 Release，绝不使用前端展示的资产列表。
+fn install_blocking(app: &AppHandle, requested_version: &str) -> Result<()> {
+    let plan = plan_release(&fetch_latest_release()?)?;
+    validate_install_target(&plan.version, &plan.assets)?;
+    if requested_version != plan.version {
+        return Err(anyhow!(
+            "请求版本 {} 与可信 Release 计划版本 {} 不一致",
+            requested_version,
+            plan.version
+        ));
+    }
+    let dir = updates_dir(&plan.version);
     fs::create_dir_all(&dir).with_context(|| format!("创建更新目录 {} 失败", dir.display()))?;
-    prune_stale_assets(&dir, &info.assets)?;
-    let http = client(DOWNLOAD_TIMEOUT)?;
+    prune_stale_assets(&dir, &plan.assets)?;
+    let http = client(DOWNLOAD_TIMEOUT, ASSET_HOSTS)?;
 
-    let total = info.assets.len();
-    let announced: u64 = info.assets.iter().map(|a| a.size).sum();
+    let total = plan.assets.len();
+    let announced: u64 = plan.assets.iter().map(|a| a.size).sum();
     let mut done: u64 = 0;
-    for (index, asset) in info.assets.iter().enumerate() {
+    for (index, asset) in plan.assets.iter().enumerate() {
         emit_progress(
             app,
             "download",
@@ -547,7 +623,7 @@ fn install_blocking(app: &AppHandle, info: &UpdateInfo) -> Result<()> {
         &format!("正在按 {SUMS_NAME} 校验安装包与全部分卷…"),
         None,
     );
-    let verified = verify_asset_set(&dir, &info.assets)?;
+    let verified = verify_asset_set(&dir, &plan.assets)?;
     emit_progress(
         app,
         "verify",
@@ -555,7 +631,7 @@ fn install_blocking(app: &AppHandle, info: &UpdateInfo) -> Result<()> {
         None,
     );
 
-    let setup = dir.join(setup_name(&info.version));
+    let setup = dir.join(setup_name(&plan.version));
     emit_progress(
         app,
         "install",
@@ -565,7 +641,7 @@ fn install_blocking(app: &AppHandle, info: &UpdateInfo) -> Result<()> {
     let _ = app.emit(
         "update-installing",
         serde_json::json!({
-            "version": info.version,
+            "version": plan.version,
             "message": "应用即将关闭，安装程序将自动完成更新并重新启动本应用。",
         }),
     );
@@ -576,10 +652,10 @@ fn install_blocking(app: &AppHandle, info: &UpdateInfo) -> Result<()> {
 }
 
 #[tauri::command]
-pub async fn install_update(app: AppHandle, info: UpdateInfo) -> Result<(), String> {
+pub async fn install_update(app: AppHandle, version: String) -> Result<(), String> {
     emit_progress(&app, "download", "正在准备下载完整安装集…", None);
     let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || install_blocking(&handle, &info))
+    tauri::async_runtime::spawn_blocking(move || install_blocking(&handle, &version))
         .await
         .map_err(|e| format!("更新任务异常：{e}"))?
         .map_err(|e| format!("{e:#}"))
@@ -630,7 +706,7 @@ mod tests {
             .iter()
             .map(|name| {
                 format!(
-                    r#"{{"name":"{name}","browser_download_url":"https://example.invalid/{name}","size":10}}"#
+                    r#"{{"name":"{name}","browser_download_url":"https://github.com/example/repo/{name}","size":10}}"#
                 )
             })
             .collect();
@@ -651,7 +727,7 @@ mod tests {
     fn asset(name: &str, kind: AssetKind) -> UpdateAsset {
         UpdateAsset {
             name: name.to_string(),
-            url: format!("https://example.invalid/{name}"),
+            url: format!("https://github.com/example/repo/{name}"),
             size: 0,
             kind,
         }
@@ -863,6 +939,57 @@ mod tests {
         )
         .unwrap();
         assert!(plan_release(&release).is_err());
+    }
+
+    #[test]
+    fn validate_set_rejects_kind_name_mismatches() {
+        let mut valid = vec![
+            asset(SUMS_NAME, AssetKind::Sums),
+            asset("Subtitle-Flash-Setup-v0.2.0.exe", AssetKind::Setup),
+            asset("Subtitle-Flash-Data.7z.001", AssetKind::Data),
+        ];
+        assert!(validate_set("0.2.0", &valid).is_ok());
+
+        // Setup 被标为 Sums、数据分卷被标为 Sums、清单被标为 Setup，均直接失败。
+        for (index, wrong_kind) in [
+            (1, AssetKind::Sums),
+            (2, AssetKind::Sums),
+            (0, AssetKind::Setup),
+        ] {
+            let mut payload = valid.clone();
+            payload[index].kind = wrong_kind;
+            assert!(validate_set("0.2.0", &payload).is_err(), "index={index}");
+        }
+        valid[1].kind = AssetKind::Data;
+        assert!(validate_set("0.2.0", &valid).is_err());
+    }
+
+    #[test]
+    fn validate_set_enforces_https_host_and_url_allowlist() {
+        let valid = vec![
+            asset(SUMS_NAME, AssetKind::Sums),
+            asset("Subtitle-Flash-Setup-v0.2.0.exe", AssetKind::Setup),
+            asset("Subtitle-Flash-Data.7z.001", AssetKind::Data),
+        ];
+        for bad in [
+            "https://evil.example/setup.exe",
+            "https://127.0.0.1/setup.exe",
+            "https://[::1]/setup.exe",
+            "https://user:pass@github.com/setup.exe",
+            "https://github.com:444/setup.exe",
+            "http://github.com/setup.exe",
+        ] {
+            let mut payload = valid.clone();
+            payload[1].url = bad.to_string();
+            assert!(validate_set("0.2.0", &payload).is_err(), "{bad}");
+        }
+
+        for host in ASSET_HOSTS {
+            let mut payload = valid.clone();
+            payload[1].url = format!("https://{host}/example/repo/setup.exe");
+            assert!(validate_set("0.2.0", &payload).is_ok(), "{host}");
+        }
+        assert_eq!(api_release_url().unwrap().host_str(), Some(API_HOST));
     }
 
     #[test]

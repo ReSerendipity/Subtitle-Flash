@@ -23,6 +23,8 @@ Subtitle-Flash 首版只使用两个 Qwen 官方模型。**权重不入库、不
 ```
 
 也可手动从 Hugging Face / ModelScope 下载同名 `model.safetensors`，按上表校验字节数与 SHA256。
+运行时在 ASR / ForcedAligner 加载前再次校验字节数与 SHA256；同尺寸但哈希错误的文件会硬停，
+不会进入模型加载。状态检查按 `path/size/mtime_ns` 缓存校验结论，避免每次 `/api/config` 重复读取约 1.8 GB 权重。
 页面顶部 `NOT_READY` 横幅与「打开模型目录」按钮显示的就是该目录。
 
 ## 1. Qwen3-ASR-0.6B（语音识别）
@@ -60,6 +62,9 @@ Subtitle-Flash 首版只使用两个 Qwen 官方模型。**权重不入库、不
 - **不使用 vLLM**：vLLM 官方仅支持 Linux（"vLLM does not support Windows natively"），
   因此本项目不把 vLLM 当作 Windows 原生后端。
 - ASR 模型按需懒加载并常驻；ForcedAligner 仅在勾选“生成时间戳”时加载，推理后立即释放显存。
+- 本文及 README 中的显存数字是特定历史样本、驱动与运行环境下的观测口径，不是所有输入的固定上限。
+  任务字段 `vram_gb` 当前取 PyTorch `torch.cuda.max_memory_allocated()` 的进程峰值统计，
+  用于相对观测，不能视为模型显存硬上限或跨任务重置值。
 
 ## 输入解码边界（R5-A 契约测试）
 
@@ -69,7 +74,7 @@ Subtitle-Flash 首版只使用两个 Qwen 官方模型。**权重不入库、不
 - 合成契约测试（`tests/test_video_decode.py`）只证明**解码路径**：1.5 s H.264 + AAC 立体声
   44.1/48 kHz 的 MP4/MKV → 16 kHz PCM_16 单声道；不代表真实影视/录屏视频的全部鲁棒性。
 - 长音频契约测试（`tests/test_long_audio.py`）使用 95 s 合成音与 `FakeTranscriber`，只证明 30 s
-  分块、时间戳偏移、进度、取消与失败不重试；**不代表真实 ASR 在长音频上的识别质量**。
+  分块、重试时间偏移、进度、协作取消与最多 2 次有界重试；**不代表真实 ASR 在长音频上的识别质量**。
 - 浏览器脚本的语言选项（`--language auto|zh|en`）通过准备阶段与 API 契约验证；真实多语种识别
   质量仍需逐语言真实权重回归（本轮只实测中文与英文短样本）。
 

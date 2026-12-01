@@ -2,15 +2,26 @@
 import json
 import re
 
+import pytest
+
 from subtitle_flash.formats import (
     SRT_TIME_LINE,
     Segment,
+    SubtitleContractError,
     Word,
+    ass_timestamp,
     group_words_into_segments,
+    normalize_segments,
+    parse_ass,
+    parse_srt,
+    parse_vtt,
+    to_ass,
     to_json,
     to_srt,
     to_txt,
     to_vtt,
+    validate_export_consistency,
+    validate_subtitle_contract,
 )
 
 
@@ -94,6 +105,76 @@ def test_empty_input_produces_valid_empty_outputs():
     assert to_vtt([]).startswith("WEBVTT")
     payload = json.loads(to_json([]))
     assert payload["segments"] == [] and payload["segment_count"] == 0
+
+
+def test_ass_header_centisecond_timecode_and_safe_text_escaping():
+    assert ass_timestamp(1.239) == "0:00:01.24"
+    text = "第一行\n第二行 C:\\tmp {override}\\N"
+    body = to_ass([Segment(id=9, start=1.239, end=2.34, text=text)])
+    assert body.startswith("[Script Info]")
+    assert "[V4+ Styles]" in body and "[Events]" in body
+    assert "0:00:01.24,0:00:02.34" in body
+    assert r"第一行\N第二行 C:\\tmp \{override\}\\N" in body
+    parsed = parse_ass(body)
+    assert len(parsed) == 1
+    assert parsed[0].text == text
+    assert parsed[0].start == 1.24 and parsed[0].end == 2.34
+
+
+def test_srt_vtt_ass_round_trip_consistency_for_same_segments():
+    segments = [
+        Segment(id=8, start=3.21, end=4.56, text="后段\n第二行"),
+        Segment(id=2, start=0.12, end=1.23, text="前段 {字面}\\N"),
+    ]
+    canonical = normalize_segments(segments)
+    assert [seg.id for seg in canonical] == [1, 2]
+    assert [seg.text for seg in canonical] == ["前段 {字面}\\N", "后段\n第二行"]
+    for render, parse in ((to_srt, parse_srt), (to_vtt, parse_vtt), (to_ass, parse_ass)):
+        parsed = parse(render(segments))
+        assert [(round(s.start, 3), round(s.end, 3), s.text) for s in parsed] == [
+            (round(s.start, 3), round(s.end, 3), s.text) for s in canonical
+        ]
+    validate_export_consistency(segments)
+
+
+@pytest.mark.parametrize("fmt", ("srt", "vtt", "ass"))
+def test_export_consistency_rejects_internal_blank_lines(fmt):
+    segments = [Segment(id=1, start=0.0, end=1.0, text="a\n\nb")]
+
+    with pytest.raises(SubtitleContractError, match="内部空行"):
+        validate_export_consistency(segments, (fmt,))
+
+
+def test_normalize_and_contract_reject_invalid_source_data():
+    normalized = normalize_segments(
+        [
+            Segment(id=4, start=2.0, end=1.0, text=" 后段 "),
+            Segment(id=7, start=-1.0, end=-0.5, text="前段"),
+            Segment(id=9, start=0.0, end=1.0, text="   "),
+        ]
+    )
+    assert [seg.id for seg in normalized] == [1, 2]
+    assert [seg.text for seg in normalized] == ["前段", "后段"]
+    assert all(seg.start >= 0 and seg.end > seg.start for seg in normalized)
+
+    invalid_sets = [
+        [Segment(id=1, start=-0.1, end=1.0, text="负数")],
+        [Segment(id=1, start=2.0, end=1.0, text="逆序")],
+        [Segment(id=1, start=0.0, end=1.0, text="  ")],
+    ]
+    for invalid in invalid_sets:
+        try:
+            validate_subtitle_contract(invalid)
+        except SubtitleContractError:
+            pass
+        else:
+            raise AssertionError(f"非法字幕应被拒绝：{invalid!r}")
+    try:
+        validate_subtitle_contract(normalized, expected_count=3)
+    except SubtitleContractError:
+        pass
+    else:
+        raise AssertionError("段落数不符应被拒绝")
 
 
 def test_zh_grouping_splits_on_punctuation():

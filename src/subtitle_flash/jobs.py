@@ -10,7 +10,7 @@ from typing import Dict, List, Optional
 
 
 from .audio import AudioError, chunk_audio, decode_to_mono_16k, probe
-from .engine import Transcriber
+from .engine import CANCELLATION_MESSAGE, EngineCancelled, Transcriber
 from .formats import Segment, Word, group_words_into_segments
 
 STATUS_PENDING = "PENDING"
@@ -73,40 +73,48 @@ class JobRunner:
         self.max_retries = max(0, max_retries)
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="subtitle")
         self._lock = threading.Lock()
+        self._state_lock = threading.RLock()
 
     @staticmethod
-    def _chunk_variant(samples, attempt: int):
-        """有界重试的边界调整：0 原样；1 去掉首尾各 0.5 s；2 取前半段。
+    def _chunk_variant(samples, attempt: int) -> tuple:
+        """返回 (重试样本, 相对原分块的时间偏移)。
 
-        不换 seed（本引擎无随机种子），也不无限重试；只针对可能的 ASR 输入边界问题
-        做两次确定性调整。短样本直接回退原样，避免切出空数组。
+        0 原样；1 去掉首尾各 0.5 s（偏移 +0.5 s）；2 取前半段（偏移 0）。
+        极短样本不足 1 s 时无法裁切，回退原样且偏移 0，避免制造空输入。
         """
-        if attempt == 0 or len(samples) < 16000 * 3:
-            return samples
         if attempt == 1:
-            trim = int(0.5 * 16000)
-            return samples[trim:-trim]
-        return samples[: len(samples) // 2]
+            trim = min(int(0.5 * 16000), len(samples) // 2)
+            if trim > 0:
+                return samples[trim : len(samples) - trim], trim / 16000.0
+        return (samples[: len(samples) // 2] if attempt == 2 else samples), 0.0
+
+    def _bind_engine_cancel(self, job: Job) -> None:
+        if hasattr(self.engine, "cancel_event"):
+            self.engine.cancel_event = job.cancel_event
 
     def _run_chunk(self, job: Job, chunk, lang_arg: str | None):
-        """转写 + 对齐整体有界重试；保留最长文本。AudioError/取消不重试（根因明确）。"""
+        """转写 + 对齐整体有界重试；AudioError/取消不重试（根因明确）。"""
         last_exc: Exception | None = None
-        best: tuple[str, str, list] | None = None
+        best: tuple[str, str, list, float] | None = None
         for attempt in range(self.max_retries + 1):
             self._check_cancel(job)
-            samples = self._chunk_variant(chunk.samples, attempt)
+            self._bind_engine_cancel(job)
+            samples, retry_offset = self._chunk_variant(chunk.samples, attempt)
             if attempt:
                 job.stage = f"重试分块 {chunk.index + 1}/{attempt}"
             try:
                 text, lang = self.engine.transcribe_chunk(samples, lang_arg)
+                self._check_cancel(job)
                 words = []
                 if job.timestamps and text.strip():
                     words = self.engine.align(samples, text, lang or "Chinese")
+                    self._check_cancel(job)
+                result = (text, lang, words, retry_offset)
                 if best is None or len(text) > len(best[0]):
-                    best = (text, lang, words)
+                    best = result
                 if text.strip():
-                    return best
-            except (AudioError, JobCancelled):
+                    return result
+            except (AudioError, JobCancelled, EngineCancelled):
                 raise
             except Exception as exc:  # noqa: BLE001 - 瞬时失败才重试，最终仍显式报错
                 last_exc = exc
@@ -136,28 +144,45 @@ class JobRunner:
         return self.jobs.get(job_id)
 
     def cancel(self, job_id: str) -> bool:
-        job = self.jobs.get(job_id)
-        if job is None or job.status not in (STATUS_PENDING, STATUS_RUNNING):
-            return False
-        job.cancel_event.set()
-        job.stage = "cancelling"
-        return True
+        with self._state_lock:
+            job = self.jobs.get(job_id)
+            if job is None or job.status not in (STATUS_PENDING, STATUS_RUNNING):
+                return False
+            job.cancel_event.set()
+            job.stage = CANCELLATION_MESSAGE
+            job.error = CANCELLATION_MESSAGE
+            return True
+
+    def _finish(self, job: Job, status: str, error: str, stage: str) -> None:
+        """在取消与终态提交的共享锁内做最终状态裁决。"""
+        with self._state_lock:
+            if job.cancel_event.is_set():
+                status = STATUS_CANCELLED
+                stage = CANCELLATION_MESSAGE
+                if not error:
+                    error = f"已取消：{CANCELLATION_MESSAGE}"
+                job.words = []
+                job.segments = []
+                job.progress = min(job.progress, 0.9)
+            job.stage = stage
+            job.error = error
+            job.status = status
 
     def _check_cancel(self, job: Job) -> None:
         if job.cancel_event.is_set():
-            raise JobCancelled("用户取消")
+            raise JobCancelled(CANCELLATION_MESSAGE)
 
     def _run(self, job: Job) -> None:
-        job.status = STATUS_RUNNING
+        self._finish(job, STATUS_RUNNING, "", "")
         job.engine_name = getattr(self.engine, "name", "unknown")
         try:
+            self._check_cancel(job)
             info = probe(job.source)
             job.duration = info.duration
             samples, sr = decode_to_mono_16k(job.source)
             chunks = chunk_audio(samples, sr, chunk_seconds=30.0)
             if not chunks:
-                job.status = STATUS_ERROR
-                job.error = "音频为空或长度不足"
+                self._finish(job, STATUS_ERROR, "音频为空或长度不足", job.stage)
                 return
 
             lang_arg = None if job.language == "auto" else {"zh": "Chinese", "en": "English"}[
@@ -171,8 +196,9 @@ class JobRunner:
 
             for chunk in chunks:
                 self._check_cancel(job)
+                self._bind_engine_cancel(job)
                 job.stage = f"转写 {chunk.index + 1}/{len(chunks)}"
-                text, lang, words = self._run_chunk(job, chunk, lang_arg)
+                text, lang, words, retry_offset = self._run_chunk(job, chunk, lang_arg)
                 if lang:
                     detected = lang
                 texts.append(text)
@@ -185,13 +211,14 @@ class JobRunner:
                         all_words.append(
                             Word(
                                 text=w.text,
-                                start=round(w.start + chunk.offset, 3),
-                                end=round(w.end + chunk.offset, 3),
+                                start=round(w.start + chunk.offset + retry_offset, 3),
+                                end=round(w.end + chunk.offset + retry_offset, 3),
                             )
                         )
                     done += 1
                     job.progress = 0.9 * (done / total)
 
+            self._check_cancel(job)
             job.detected_language = detected
             job.words = all_words
             if job.timestamps and all_words:
@@ -205,21 +232,23 @@ class JobRunner:
                 ] if full_text.strip() else []
                 job.segments = segs
             job.progress = 1.0
-            job.stage = "done"
-            job.status = STATUS_DONE
             vram = getattr(self.engine, "peak_vram_gb", None)
             if callable(vram):
                 job.vram_gb = vram()
-        except JobCancelled:
-            job.status = STATUS_CANCELLED
-            job.stage = "cancelled"
-            job.error = "已取消"
+            self._finish(job, STATUS_DONE, "", "done")
+        except (JobCancelled, EngineCancelled):
+            job.words = []
+            job.segments = []
+            self._finish(
+                job,
+                STATUS_CANCELLED,
+                f"已取消：{CANCELLATION_MESSAGE}",
+                CANCELLATION_MESSAGE,
+            )
         except AudioError as exc:
-            job.status = STATUS_ERROR
-            job.error = f"{type(exc).__name__}: {exc}"
+            self._finish(job, STATUS_ERROR, f"{type(exc).__name__}: {exc}", job.stage)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
-            job.status = STATUS_ERROR
-            job.error = f"{type(exc).__name__}: {exc}"
+            self._finish(job, STATUS_ERROR, f"{type(exc).__name__}: {exc}", job.stage)
 
     def edit_segments(self, job_id: str, edits: List[dict]) -> List[Segment]:
         job = self.jobs.get(job_id)

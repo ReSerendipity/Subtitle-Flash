@@ -242,7 +242,7 @@
           $("doUpdate").addEventListener("click", async () => {
             $("doUpdate").disabled = true;
             try {
-              await bridge.invoke("install_update", { info: info });
+              await bridge.invoke("install_update", { version: info.version });
             } catch (err) {
               $("updateText").textContent = "更新失败：" + err;
               $("doUpdate").disabled = false;

@@ -39,7 +39,8 @@ def test_frontend_listens_installing_and_offers_check() -> None:
     assert 'listen("update-installing"' in bridge
     assert 'listen("update-progress"' in bridge
     assert 'bridge.invoke("check_update")' in bridge
-    assert 'bridge.invoke("install_update"' in bridge
+    assert 'bridge.invoke("install_update", { version: info.version })' in bridge
+    assert 'bridge.invoke("install_update", { info: info })' not in bridge
     assert 'id="checkUpdate"' in bridge
     assert "escapeHtml" in bridge, "更新说明必须转义，避免 HTML 注入"
 
@@ -93,13 +94,34 @@ def test_updater_requires_complete_asset_set() -> None:
     assert "fs::rename(&temp, &target)" in updater, "分卷必须先写 .part 再原子改名"
     assert ".bytes()?" not in updater and ".to_vec()" not in updater, "禁止把 2GB 分卷整体读入内存"
     assert '.join("updates")' in updater, "下载目录必须落在 <App>\\updates 并按版本分目录"
-    assert 'starts_with("https://")' in updater, "前端回传与 Release 的资产 URL 必须限 https"
+    assert "reqwest::Url::parse" in updater, "资产 URL 必须按 Url API 解析"
+    assert "validate_https_url" in updater and "ASSET_HOSTS" in updater
+    assert "release-assets.githubusercontent.com" in updater
+    assert "Policy::custom" in updater and "attempt.previous().len()" in updater
+    assert "kind/name 不一致" in updater
     assert "未知资产" in updater, "资产集外文件名必须拒绝，不能只拦额外 exe"
 
 
-def test_frontend_carries_asset_list_to_install_command() -> None:
+def test_install_command_refetches_trusted_release_with_version_only() -> None:
+    updater = _read("desktop/src-tauri/src/updater.rs")
     page = _read("desktop/src/index.html")
+    assert "pub async fn install_update(app: AppHandle, version: String)" in updater
+    assert "info: UpdateInfo" not in updater
+    install = updater.split("fn install_blocking", 1)[1].split("#[tauri::command]", 1)[0]
+    assert "fetch_latest_release" in install and "plan_release" in install
+    assert "请求版本" in install and "可信 Release 计划版本" in install
     assert 'a.kind === "data"' in page
-    assert "info.assets" in page, "前端必须展示完整资产集（Setup + 分卷 + 清单）"
+    assert "info.assets" in page, "前端仍展示完整资产集，但安装只传版本号"
     assert "formatBytes" in page
-    assert 'bridge.invoke("install_update", { info: info })' in page
+    assert 'bridge.invoke("install_update", { version: info.version })' in page
+
+
+def test_release_service_health_is_a_blocking_gate() -> None:
+    workflow = _read(".github/workflows/verify-relaunch.yml")
+    health = workflow.split("- name: Assert service healthy", 1)[1]
+    assert "exit 0" not in health
+    assert "Write-Warning" not in health
+    assert 'if (-not (Test-Path -LiteralPath $candidate))' in health
+    assert "throw" in health
+    assert "$r.StatusCode -eq 200" in health
+    assert "engine_ready" not in health, "NOT_READY 但 /api/config HTTP 200 即服务健康"

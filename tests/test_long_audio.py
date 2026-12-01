@@ -1,4 +1,4 @@
-"""长音频（>30 s）契约：分块、进度中间态、取消、失败不重试边界。
+"""长音频（>30 s）契约：分块、进度中间态、取消与有界重试时间偏移。
 
 全部使用 FakeTranscriber 派生引擎；不加载真实 ASR、不跑 GPU、不下载。
 """
@@ -123,10 +123,32 @@ def test_long_job_cancel_discards_partial_results(long_wav):
     assert runner.cancel(job.id) is True
     _wait(job)
     assert job.status == STATUS_CANCELLED
-    assert job.error == "已取消"
+    assert "已取消" in job.error and "当前推理完成后生效" in job.error
     assert 1 <= len(engine.chunk_seconds) <= 2, engine.chunk_seconds
     assert job.words == [] and job.segments == [], "取消后不得提交部分结果"
     assert job.progress < 1.0
+
+
+def test_retry_variant_returns_explicit_time_offset():
+    samples = np.zeros(5 * 16000, dtype=np.float32)
+    original, offset = JobRunner._chunk_variant(samples, 0)
+    trimmed, retry_offset = JobRunner._chunk_variant(samples, 1)
+    first_half, second_offset = JobRunner._chunk_variant(samples, 2)
+    assert len(original) == 5 * 16000 and offset == 0.0
+    assert len(trimmed) == 4 * 16000 and retry_offset == 0.5
+    assert len(first_half) == 2.5 * 16000 and second_offset == 0.0
+
+
+def test_retry_success_keeps_absolute_word_timestamps(long_wav):
+    engine = RecordingFake(fail_on_call=1)
+    runner = JobRunner(engine)
+    job = runner.create(long_wav, language="zh", timestamps=True)
+    _wait(job)
+    assert job.status == STATUS_DONE, job.error
+    assert engine.chunk_seconds == [30.0, 29.0, 30.0, 30.0, 5.0]
+    assert job.retries == 1
+    assert job.words[0].start == 0.5, "裁掉首 0.5 秒后必须补回偏移，不能提前 0.5 秒"
+    assert job.words[0].end > 0.5
 
 
 @pytest.mark.parametrize("fail_on_call", [1, 2, 4])

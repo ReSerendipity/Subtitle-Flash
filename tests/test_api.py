@@ -11,7 +11,8 @@ from fastapi.testclient import TestClient
 
 from subtitle_flash import server
 from subtitle_flash.engine import FakeTranscriber
-from subtitle_flash.jobs import JobRunner
+from subtitle_flash.formats import Segment
+from subtitle_flash.jobs import Job, JobRunner
 from subtitle_flash.server import export_filename
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -54,6 +55,7 @@ def test_index_page_served():
     resp = client.get("/")
     assert resp.status_code == 200
     assert "Subtitle-Flash" in resp.text
+    assert 'data-export="ass"' in resp.text and "导出 ASS" in resp.text
 
 
 def test_edit_segments_then_export_reflects_edit():
@@ -138,6 +140,7 @@ def _upload_and_transcribe(filename: str) -> str:
     [
         ("srt", "application/x-subrip", lambda body: " --> " in body),
         ("vtt", "text/vtt", lambda body: body.startswith("WEBVTT")),
+        ("ass", "text/x-ssa", lambda body: body.startswith("[Script Info]") and "Dialogue:" in body),
         ("txt", "text/plain", lambda body: "WEBVTT" not in body and "-->" not in body),
         ("json", "application/json", lambda body: '"segments"' in body),
     ],
@@ -178,6 +181,26 @@ def test_export_filename_sanitizes_and_keeps_suffix():
         assert name.endswith(".txt")
         assert not re.search(r'[<>:"/\\|?*\x00-\x1f]', name), name
         assert name.strip() == name and not name.startswith(".")
+
+
+@pytest.mark.parametrize("fmt", ("srt", "vtt", "ass"))
+def test_export_rejects_internal_blank_lines(fmt):
+    job = Job(
+        id=f"blank-line-{fmt}",
+        source="clip.wav",
+        language="zh",
+        timestamps=False,
+        status="DONE",
+        segments=[Segment(id=1, start=0.0, end=1.0, text="a\n\nb")],
+    )
+    server.runner.jobs[job.id] = job
+
+    resp = client.get(f"/api/jobs/{job.id}/export?fmt={fmt}")
+
+    assert resp.status_code == 422, resp.text
+    assert "内部空行" in resp.json()["detail"]
+    assert "content-disposition" not in resp.headers
+    assert "-->" not in resp.text and "Dialogue:" not in resp.text
 
 
 def test_export_rejects_unknown_format():

@@ -48,7 +48,7 @@ def test_engine_state_transitions_loading_to_error_on_bad_weights(tmp_path, monk
     fake_file.write_bytes(b"not a model")
 
     # 伪造“权重文件存在且大小正确”，让懒加载真正进入 LOADING
-    monkeypatch.setattr(catalog, "weight_present", lambda key: True)
+    monkeypatch.setattr(catalog, "weight_present", lambda key, use_cache=True: True)
 
     engine = QwenTranscriber(catalog)
     seen = {}

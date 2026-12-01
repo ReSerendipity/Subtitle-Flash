@@ -157,8 +157,7 @@ jobs:
           $userPortFile = Join-Path $env:LOCALAPPDATA 'Subtitle-Flash\data\.server_port'
           $candidate = if (Test-Path -LiteralPath $portFile) { $portFile } else { $userPortFile }
           if (-not (Test-Path -LiteralPath $candidate)) {
-            Write-Warning "未找到端口文件；壳进程已自动重启即证明第 7 步成立"
-            exit 0
+            throw "未找到端口文件；无法验证安装后服务健康"
           }
           $port = (Get-Content -LiteralPath $candidate -Raw).Trim()
           $ok = $false
@@ -169,5 +168,5 @@ jobs:
             } catch { Start-Sleep -Seconds 5 }
           }
           if (-not $ok) {
-            Write-Warning "服务 2 分钟内未就绪（runner 无权重/torch 时 engine_state 可能是 NOT_READY）"
+            throw "服务 2 分钟内未就绪；/api/config HTTP 200 即健康，不要求模型引擎 READY"
           }
