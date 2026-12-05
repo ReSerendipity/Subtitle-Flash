@@ -44,3 +44,14 @@ build/
 
 # Qoder 本地工作区（IDE/Agent 运行态，不入库）
 .qoder/
+
+# 仅本地容器与 agent 契约（governance §7/§13.1）
+AGENTS.md
+/local/*
+!/local/agents/
+/local/agents/*
+!/local/agents/GOTCHAS.md
+!/local/agents/REVISION_LOG.md
+
+# 本机桌面构建输出
+/build/
