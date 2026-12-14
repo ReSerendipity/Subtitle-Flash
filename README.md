@@ -1,5 +1,9 @@
 # Subtitle-Flash
 
+[![CI](https://github.com/ReSerendipity/Subtitle-Flash/actions/workflows/ci.yml/badge.svg)](https://github.com/ReSerendipity/Subtitle-Flash/actions/workflows/ci.yml) · [![License](https://img.shields.io/github/license/ReSerendipity/Subtitle-Flash)](LICENSE)
+
+> 治理规范：[ReSerendipity/.github/governance](https://github.com/ReSerendipity/.github/tree/main/governance)
+
 本地中文/英文语音转字幕工作台。首版只使用两个 Qwen 官方模型：
 **Qwen3-ASR-0.6B**（语音识别）+ **Qwen3-ForcedAligner-0.6B**（词级时间戳）。
 不接入 SenseVoiceSmall，不使用 vLLM（Windows 原生走 Transformers 后端）。
@@ -20,6 +24,14 @@
   取消不承诺中断正在执行的 native 推理，当前调用返回后丢弃结果并生效。
 - 无权重时界面明确显示 `NOT_READY`；有权重后显示真实 `READY / LOADING / ERROR`。
 - ASR 模型按需懒加载；ForcedAligner 仅在需要时间戳时加载，推理后立即释放显存。
+
+**工作台实拍（2026-12-14，真实运行界面，仓内公开样例音频）**
+
+![中文转写结果：时间段列表、可编辑文本与导出菜单](docs/assets/readme-subtitle-flash-01-zh-transcript-20261214.png)
+
+![英文转写结果：同面板展示英文段时间码与文本](docs/assets/readme-subtitle-flash-02-en-transcript-20261214.png)
+
+*图注：上为中文样例 `zh_16k.wav` 真实转写结果（3 段时间码 + 可编辑文本，顶部为 SRT/VTT/ASS/TXT/JSON 导出菜单与播放器）；下为英文样例 `en_16k.wav` 真实转写结果。画面仅截取右侧结果面板，不含本机路径等可识别元素。*
 
 ## 安装（项目内干净隔离环境，不动全局 Python/torch）
 
@@ -73,7 +85,7 @@ $env:PYTHONPATH="src"
 - 发版契约（端口/健康端点/staging/安装/卸载/CLI/更新）见 `docs/RELEASE_PROFILE.md`。
 
 ```powershell
-# 构建（D 盘构建根，含 cargo 门禁与隔离冒烟）
+# 构建（默认 <仓库根>\build，可用 -BuildRoot 覆盖；含 cargo 门禁与隔离冒烟）
 .\scripts\build_desktop_bundle.ps1
 # 静默安装 / 卸载
 Start-Process .\dist\Subtitle-Flash-Setup-v0.1.0.exe -ArgumentList '/S' -Wait
@@ -187,3 +199,21 @@ $PY = "<装有 Playwright 的 Python>"                     # 复用本机已有�
 - 项目代码：Apache-2.0（见 `LICENSE`）。
 - 模型权重：Qwen3-ASR-0.6B 与 Qwen3-ForcedAligner-0.6B 均为 Apache-2.0，**不随项目分发**，
   归属与许可声明见 `NOTICE` / `THIRD_PARTY_NOTICES` / `docs/MODELS.md`。
+
+## English
+
+Subtitle-Flash is a local Chinese/English speech-to-subtitle workbench built on two official Qwen models: Qwen3-ASR-0.6B for recognition and Qwen3-ForcedAligner-0.6B for word-level timestamps. It accepts WAV/MP3/MP4 (via local FFmpeg), transcribes in Chinese or English, and exports SRT/VTT/ASS/TXT/JSON through a FastAPI web UI and a product CLI (`subtitle`). Real transcription and timestamping were verified on an RTX 5070 Ti Laptop (12 GB), and the Edge browser loop covers upload, editing, export, and playback. Weights are pulled on demand from the official Qwen Hugging Face repositories and are not committed or bundled.
+
+![English transcript: per-segment time codes, editable text and export menu](docs/assets/readme-subtitle-flash-02-en-transcript-20261214.png)
+
+*Caption: real transcription of the bundled English sample `en_16k.wav` — three segments with time codes and editable text, plus the SRT/VTT/ASS/TXT/JSON export menu. Screenshot taken on 2026-12-14 from the real running local server.*
+
+## 架构
+
+组件依赖、数据流、外部运行时与变更影响面见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+## 发布与更新（FAM-07/08/09）
+
+- FAM-07：Release 强制 `SHA256SUMS` + `SHA256SUMS.sig`（SSH Ed25519，`family-release-2026` / `family-release`）。更新器先验签清单，再校验安装包与数据卷；缺签名拒绝更新。发布时执行 `scripts/release/sign_release.ps1`。
+- FAM-08：`family_update.ps1` 助手备份 `app/`、等待安装结果，并按 `StartupStore` 记录的端口轮询 `http://127.0.0.1:{port}/api/config`；失败回滚并重启旧版本；NSIS 失败分支写入结果文件。
+- FAM-09：内置 `family_licensing.py`，提供 `/license` 与 `/api/license/*`；EULA 接受记录持久化。
