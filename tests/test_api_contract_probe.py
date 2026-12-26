@@ -71,7 +71,12 @@ def test_all_nine_endpoints_real_contract(client: TestClient) -> None:
         time.sleep(0.02)
     records.append(_record("GET /api/jobs/{id}", r))
     body = r.json()
-    assert r.status_code == 200 and body["status"] == "DONE" and isinstance(body["segments"], list)
+    assert r.status_code == 200 and body["status"] == "DONE" and body["segment_count"] > 0
+    assert "segments" not in body, "任务详情只返回元数据（SUB-03）"
+
+    r = client.get(f"/api/jobs/{job_id}/segments", params={"offset": 0, "limit": 20})
+    assert r.status_code == 200 and isinstance(r.json()["segments"], list)
+    assert r.json()["total"] == body["segment_count"]
 
     r = client.put(f"/api/jobs/{job_id}/segments", json=[{"id": 1, "text": "实测编辑"}])
     records.append(_record("PUT /api/jobs/{id}/segments (JSON 数组)", r))

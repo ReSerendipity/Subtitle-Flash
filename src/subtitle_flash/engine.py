@@ -176,6 +176,89 @@ class ModelCatalog:
         """缺失权重的模型名（供 /api/config 与桌面壳提示）。"""
         return [self.models[k].name for k in self.models if not self.weight_present(k)]
 
+    # ------------------------------------------------------------------
+    # SUB-02：请求路径不做全量哈希。
+    #
+    # 3.7 GB 权重在 /api/config 里逐次 SHA256 会把首屏拖到几十秒。这里引入
+    # “校验清单”（path/size/mtime_ns/期望哈希），只有清单命中才直接判定可用；
+    # 全量哈希由后台校验线程完成并写回清单。`weight_present()` 仍是权威判定，
+    # 引擎加载权重前依旧会完整校验，快速路径只用于状态展示。
+    # ------------------------------------------------------------------
+    def manifest_path(self) -> Path:
+        return models_root() / ".weights-manifest.json"
+
+    def _read_manifest(self) -> dict:
+        try:
+            with open(self.manifest_path(), "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_manifest_entry(self, key: str, rec: "ModelRecord", path: str, metadata) -> None:
+        with self._weight_cache_lock:
+            manifest = self._read_manifest()
+            manifest[key] = {
+                "path": path,
+                "size": metadata.st_size,
+                "mtime_ns": _weight_stat_signature(metadata)[1],
+                "sha256": rec.weight_sha256.lower(),
+            }
+            try:
+                tmp = self.manifest_path().with_suffix(".tmp")
+                tmp.parent.mkdir(parents=True, exist_ok=True)
+                with open(tmp, "w", encoding="utf-8") as handle:
+                    json.dump(manifest, handle, ensure_ascii=False, indent=2)
+                os.replace(tmp, self.manifest_path())
+            except OSError:
+                # 清单写失败只影响下次快速判定，不影响正确性
+                pass
+
+    def weight_state(self, key: str) -> str:
+        """快速状态：missing / unverified / verified（不读文件内容）。"""
+        rec = self.models[key]
+        path = os.path.abspath(os.path.join(self.local_path(key), rec.weight_file))
+        try:
+            metadata = os.stat(path)
+        except OSError:
+            return "missing"
+        if not stat_module.S_ISREG(metadata.st_mode) or metadata.st_size != rec.weight_bytes:
+            return "missing"
+        entry = self._read_manifest().get(key)
+        if not isinstance(entry, dict):
+            return "unverified"
+        same_file = (
+            entry.get("path") == path
+            and entry.get("size") == metadata.st_size
+            and entry.get("mtime_ns") == _weight_stat_signature(metadata)[1]
+            and str(entry.get("sha256", "")).lower() == rec.weight_sha256.lower()
+        )
+        return "verified" if same_file else "unverified"
+
+    def weight_verified(self, key: str) -> bool:
+        """清单命中的可用性判定；不触发哈希。"""
+        return self.weight_state(key) == "verified"
+
+    def verify_weight(self, key: str) -> bool:
+        """完整哈希校验并在成功时写入清单（后台校验线程调用）。"""
+        rec = self.models[key]
+        path = os.path.abspath(os.path.join(self.local_path(key), rec.weight_file))
+        try:
+            metadata = os.stat(path)
+        except OSError:
+            return False
+        if not self.weight_present(key, use_cache=False):
+            return False
+        self._write_manifest_entry(key, rec, path, metadata)
+        return True
+
+    def ready_fast(self) -> bool:
+        """快速可用性：只要求文件存在且大小正确（不读内容）。"""
+        return all(self.weight_state(k) != "missing" for k in self.models)
+
+    def missing_model_names_fast(self) -> List[str]:
+        return [self.models[k].name for k in self.models if self.weight_state(k) == "missing"]
+
 
 class Transcriber(Protocol):
     name: str
