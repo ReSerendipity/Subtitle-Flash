@@ -1,0 +1,13 @@
+{
+  "name": "Subtitle-Flash",
+  "version": "0.1.0",
+  "channel": "stable",
+  "release_date": "2026-12-05",
+  "minimum_shell_version": "0.1.0",
+  "versions": {
+    "python": "0.1.0",
+    "shell": "0.1.0",
+    "installer": "0.1.0"
+  },
+  "changelog": "0.1.0：统一 version.json 版本源；Python 包、Tauri 壳与 NSIS 安装器版本由 CI 校验。"
+}

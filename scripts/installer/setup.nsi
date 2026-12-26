@@ -56,6 +56,27 @@ Var StartMenuFolder
 Var TOOLSDIR
 Var KEEP_DATA
 
+; FAM-08：把安装结果写回更新助手；没有结果文件视为失败并回滚。
+Function WriteUpdateResult
+  Pop $1
+  ReadEnvStr $0 "FAMILY_UPDATE_RESULT"
+  StrCmp $0 "" done
+  FileOpen $9 "$0" w
+  StrCmp $1 "1" success
+  FileWrite $9 '{"success":false,"exit_code":1,"version":"${APP_VERSION}"}'
+  Goto close
+  success:
+  FileWrite $9 '{"success":true,"exit_code":0,"version":"${APP_VERSION}"}'
+  close:
+  FileClose $9
+  done:
+FunctionEnd
+
+Function .onInstFailed
+  Push "0"
+  Call WriteUpdateResult
+FunctionEnd
+
 ; ---------- 终止运行中的壳与 Python 子进程 ----------
 !macro KillRunning
   DetailPrint "检测到 ${APP_NAME} 可能正在运行，正在终止..."
@@ -231,6 +252,8 @@ Section "${APP_DISPLAY_NAME}" SEC_APP
   ${If} $0 != ""
     DetailPrint "更新安装完成，正在重新启动 ${APP_DISPLAY_NAME}…"
     Exec '"$INSTDIR\${APP_EXE}"'
+    Push "1"
+    Call WriteUpdateResult
   ${EndIf}
   RMDir /r "$TOOLSDIR"
 SectionEnd

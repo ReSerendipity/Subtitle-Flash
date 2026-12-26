@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "matrix_version": "2026-12-05.1",
+  "product": {
+    "id": "subtitle-flash",
+    "name": "Subtitle-Flash",
+    "license_version": "1.0.0",
+    "eula_version": "1.0.0",
+    "components": [
+      {
+        "name": "项目代码",
+        "license": "Apache-2.0",
+        "commercial": true,
+        "source": "仓库 LICENSE",
+        "status": "verified"
+      },
+      {
+        "name": "Qwen3-ASR-0.6B",
+        "license": "Apache-2.0",
+        "commercial": true,
+        "source": "Qwen 官方模型卡",
+        "status": "verified"
+      },
+      {
+        "name": "Qwen3-ForcedAligner-0.6B",
+        "license": "Apache-2.0",
+        "commercial": true,
+        "source": "Qwen 官方模型卡",
+        "status": "verified"
+      }
+    ]
+  }
+}

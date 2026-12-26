@@ -76,7 +76,8 @@ def test_ci_workflow_covers_full_relaunch_chain() -> None:
     assert "'/S','/RELAUNCH'" in wf
     assert "$appPid" in wf and "$pid =" not in wf  # $pid 只读，不能赋值
     assert "--repo \"${{ github.repository }}\"" in wf
-    assert "actions/checkout@v4" in wf
+    # 允许 tag 或固定 SHA（供应链加固后仓库统一 pin 到 40 位 SHA，注释仍标 v4）。
+    assert re.search(r"actions/checkout@(?:v4|[0-9a-f]{40})", wf), "checkout 必须固定到 v4 或 40 位 SHA"
     assert "Subtitle-Flash-Data.7z.*" in wf, "外置数据分卷必须与 Setup 同目录"
     assert '"SHA256SUMS"' in wf, "CI 必须单独下载校验清单（不以 Subtitle-Flash 开头）"
     assert "Get-FileHash" in wf, "CI 必须逐文件校验 Setup 与全部分卷"
@@ -92,7 +93,8 @@ def test_updater_requires_complete_asset_set() -> None:
     assert "fn verify_asset_set(" in updater, "必须按 SHA256SUMS 逐文件校验"
     assert "fn persist_stream" in updater
     assert "fs::rename(&temp, &target)" in updater, "分卷必须先写 .part 再原子改名"
-    assert ".bytes()?" not in updater and ".to_vec()" not in updater, "禁止把 2GB 分卷整体读入内存"
+    production = updater.split("#[cfg(test)]", 1)[0]
+    assert ".bytes()?" not in production and ".to_vec()" not in production, "禁止把 2GB 分卷整体读入内存"
     assert '.join("updates")' in updater, "下载目录必须落在 <App>\\updates 并按版本分目录"
     assert "reqwest::Url::parse" in updater, "资产 URL 必须按 Url API 解析"
     assert "validate_https_url" in updater and "ASSET_HOSTS" in updater

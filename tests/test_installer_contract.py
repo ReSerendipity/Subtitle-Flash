@@ -3,10 +3,14 @@
 Windows 工具环境禁止直接调 cmd.exe，故 .cmd 逻辑以等价 Python 函数模拟；
 NSIS 侧用 makensis 实编译验证（见报告），此处钉住源码契约防止回退。
 """
+import os
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-INSTDIR = r"C:\Users\Doro\AppData\Local\Programs\Subtitle-Flash"
+# 合成夹具：按本机环境动态拼出同形态安装目录，源码不写死机器路径。
+_INSTDIR_ROOT = os.environ.get("LOCALAPPDATA", tempfile.gettempdir()).rstrip("\\")
+INSTDIR = _INSTDIR_ROOT + r"\Programs\Subtitle-Flash"
 
 
 def add_to_user_path(current: str, instdir: str = INSTDIR) -> str:

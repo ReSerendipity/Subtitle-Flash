@@ -216,6 +216,13 @@
           escapeHtml((p && p.message) || "应用即将关闭，安装程序将自动完成更新并重新启动。") + "</b>";
         $("updateActions").hidden = true;
       });
+      await bridge.listen("update-available", (event) => {
+        const info = event && event.payload;
+        if (!info) return;
+        $("updateBox").hidden = false;
+        $("updateText").textContent =
+          "发现新版本 v" + info.version + "，点击“检查更新”查看并安装。";
+      });
 
       $("checkUpdate").addEventListener("click", async () => {
         $("updateBox").hidden = false;
