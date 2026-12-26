@@ -15,6 +15,11 @@ models/
 data/uploads/
 data/jobs/
 data/cli_jobs/
+data/job_records/
+data/licenses/
+data/tasks.sqlite3
+data/tasks.sqlite3-shm
+data/tasks.sqlite3-wal
 data/.server_port
 results/
 .scratch/
