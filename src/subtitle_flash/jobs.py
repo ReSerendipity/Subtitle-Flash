@@ -552,7 +552,7 @@ class JobRunner:
 
     def diarize(self, job_id: str) -> dict:
         """SUB-07：调用可选本地 diarization 后端并把 speaker 写回 segments。"""
-        from .diarization import DiarizationUnavailable, assign_speakers, run_backend
+        from .diarization import assign_speakers, run_backend
 
         job = self.jobs.get(job_id)
         if job is None:

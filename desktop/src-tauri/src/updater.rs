@@ -169,6 +169,7 @@ pub fn is_newer(current: &str, remote: &str) -> bool {
 }
 
 /// 给安装器的参数：`/S` 静默 + `/RELAUNCH` 让安装器装完自动拉起应用。
+#[cfg(test)]
 pub fn installer_args() -> Vec<&'static str> {
     vec!["/S", "/RELAUNCH"]
 }
@@ -556,7 +557,6 @@ fn write_temp_at<R: Read>(
 ) -> Result<u64> {
     let mut file = if offset > 0 {
         fs::OpenOptions::new()
-            .write(true)
             .append(true)
             .open(temp)
             .with_context(|| format!("打开续传临时文件 {} 失败", temp.display()))?
@@ -981,7 +981,7 @@ mod tests {
     }
 
     fn release(tag: &str, names: &[&str]) -> GhRelease {
-        let mut all: Vec<&str> = names.iter().copied().collect();
+        let mut all: Vec<&str> = names.to_vec();
         if !all.contains(&SUMS_SIG_NAME) {
             all.push(SUMS_SIG_NAME);
         }

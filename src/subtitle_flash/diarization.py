@@ -52,7 +52,8 @@ def run_backend(audio_path: str | Path, timeout: float = 120.0) -> list[dict]:
         if not isinstance(item, dict):
             continue
         try:
-            start = float(item["start"]); end = float(item["end"])
+            start = float(item["start"])
+            end = float(item["end"])
         except (KeyError, TypeError, ValueError):
             continue
         if end <= start:
