@@ -80,7 +80,8 @@ def test_mp3_uses_local_ffmpeg(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr.decode(errors="ignore")
     samples, sr = decode_to_mono_16k(str(mp3))
-    assert sr == 16000 and len(samples) == 16000
+    # MP3 编码器延迟/解码裁剪会带来约几十毫秒的帧数偏移，长度只做量级校验
+    assert sr == 16000 and abs(len(samples) - 16000) <= 2400
 
 
 def test_chunk_audio_offsets_and_lengths():
