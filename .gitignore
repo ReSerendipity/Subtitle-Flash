@@ -31,7 +31,6 @@ backups/
 # OS / editor
 Thumbs.db
 .DS_Store
-.idea/
 .vscode/
 
 # 备份/历史虚拟环境（不入库）
