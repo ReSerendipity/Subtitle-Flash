@@ -3,6 +3,7 @@
 [![CI](https://github.com/ReSerendipity/Subtitle-Flash/actions/workflows/ci.yml/badge.svg)](https://github.com/ReSerendipity/Subtitle-Flash/actions/workflows/ci.yml) · [![License](https://img.shields.io/github/license/ReSerendipity/Subtitle-Flash)](LICENSE)
 
 > 治理规范：[ReSerendipity/.github/governance](https://github.com/ReSerendipity/.github/tree/main/governance)
+> 公开契约：[docs/agent-contract.md](docs/agent-contract.md)
 
 本地中文/英文语音转字幕工作台。首版只使用两个 Qwen 官方模型：
 **Qwen3-ASR-0.6B**（语音识别）+ **Qwen3-ForcedAligner-0.6B**（词级时间戳）。
