@@ -1,0 +1,39 @@
+# 统一 UTF-8 + LF 行尾（§12.1 / §18.2）；与 .editorconfig 的 end_of_line 同口径
+* text=auto
+
+*.py    text eol=lf
+*.js    text eol=lf
+*.json  text eol=lf
+*.yaml  text eol=lf
+*.yml   text eol=lf
+*.toml  text eol=lf
+*.md    text eol=lf
+*.html  text eol=lf
+*.css   text eol=lf
+*.svg   text eol=lf
+*.txt   text eol=lf
+*.sh    text eol=lf
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.webp binary
+*.ico  binary
+*.woff binary
+*.woff2 binary
+*.zip  binary
+*.gz   binary
+*.exe  binary
+*.dll  binary
+*.so   binary
+*.pyd  binary
+*.pdf  binary
+*.mp3  binary
+*.wav  binary
+
+/.gitignore text eol=lf
+/.gitattributes text eol=lf
