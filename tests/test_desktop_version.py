@@ -43,7 +43,7 @@ def test_desktop_version_triple_matches_main() -> None:
 def test_desktop_cli_is_pinned_locally() -> None:
     """家族惯例：CLI 只做项目内 devDependency 精确钉版，不全局安装。"""
     package = json.loads((ROOT / "desktop" / "package.json").read_text(encoding="utf-8"))
-    assert package["devDependencies"]["@tauri-apps/cli"] == "2.12.6"
+    assert package["devDependencies"]["@tauri-apps/cli"] == "2.13.0"
 
 
 def test_shell_commands_match_app_manifest() -> None:
