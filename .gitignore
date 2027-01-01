@@ -6,7 +6,7 @@ venv/
 .pytest_cache/
 *.egg-info/
 
-# Model weights (never commit; see README/docs-MODELS.md)
+# Model weights (never commit; see docs/MODELS.md)
 models/
 .hf_cache/
 *.safetensors
