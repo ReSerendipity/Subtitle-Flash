@@ -1,7 +1,10 @@
 """状态回归：无权重时 UI/引擎必须呈 NOT_READY（含 NOT_READY -> LOADING -> ERROR）。"""
 import json
+import sys
+import types
 from pathlib import Path
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -52,16 +55,24 @@ def test_engine_state_transitions_loading_to_error_on_bad_weights(tmp_path, monk
 
     engine = QwenTranscriber(catalog)
     seen = {}
-    real_dtype = engine._torch_dtype
 
     def spy_dtype():
         # 此函数在 ensure_asr 内部、状态置为 LOADING 之后被调用
         seen["during"] = engine.status()["state"]
-        return real_dtype()
+        return "float32"
 
     monkeypatch.setattr(engine, "_torch_dtype", spy_dtype)
+
+    def broken_from_pretrained(*args, **kwargs):
+        raise RuntimeError("corrupt weights")
+
+    fake_model = types.SimpleNamespace(from_pretrained=staticmethod(broken_from_pretrained))
+    fake_qwen_asr = types.ModuleType("qwen_asr")
+    fake_qwen_asr.Qwen3ASRModel = fake_model
+    monkeypatch.setitem(sys.modules, "qwen_asr", fake_qwen_asr)
+
     with pytest.raises(EngineError):
-        engine.transcribe_chunk(b"", None)
+        engine.transcribe_chunk(np.zeros(16, dtype=np.float32), None)
     assert seen.get("during") == ENGINE_STATE_LOADING
     assert engine.status()["state"] == ENGINE_STATE_ERROR
     assert engine.status()["error"]

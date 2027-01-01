@@ -36,6 +36,8 @@ def run_cli(args: list[str], env: dict[str, str], cwd: Path | None = None) -> su
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
         check=False,
     )

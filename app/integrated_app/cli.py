@@ -23,6 +23,7 @@ from app.integrated_app.cli_output import (  # noqa: E402
     EXIT_USAGE_ERROR,
     Result,
     begin_json_mode,
+    configure_utf8_stdio,
     emit,
     end_json_mode,
 )
@@ -320,6 +321,7 @@ def _main_impl(raw: list[str], as_json: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_utf8_stdio()
     raw = list(sys.argv[1:] if argv is None else argv)
     meta = handle_meta_command(raw, build_parser(), prog="subtitle")
     if meta is not None:

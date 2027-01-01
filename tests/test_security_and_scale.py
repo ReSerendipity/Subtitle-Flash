@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -75,6 +76,8 @@ def test_manifest_marks_verified_without_rehash(monkeypatch, tmp_path):
     assert catalog.weight_verified("asr") is True
 
     weight.write_bytes(b"badd")  # 同尺寸替换
+    mtime_ns = weight.stat().st_mtime_ns
+    os.utime(weight, ns=(mtime_ns + 1_000_000_000, mtime_ns + 1_000_000_000))
     assert catalog.weight_state("asr") == "unverified", "同尺寸替换必须让清单失效"
 
 

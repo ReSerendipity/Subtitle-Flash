@@ -22,6 +22,17 @@ _CODE_TO_EXIT = {
     "BUSINESS_ERROR": EXIT_RUNTIME_ERROR,
 }
 
+def configure_utf8_stdio() -> None:
+    """Windows 管道/重定向下 stdout/stderr 可能是 cp1252，强制 UTF-8 防止中文输出报错。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
 _real_stdout: TextIO | None = None
 
 
