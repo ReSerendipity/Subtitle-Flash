@@ -134,7 +134,8 @@ def test_unsupported_upload_and_missing_job_errors():
     bad = client.post("/api/upload", files={"file": ("clip.flac", b"x", "audio/flac")})
     assert bad.status_code == 400
     missing = client.post(
-        "/api/jobs", json={"path": os.path.join(ROOT, "nope.wav"), "language": "zh", "timestamps": True}
+        "/api/jobs",
+        json={"path": "missing-inside-uploads.wav", "language": "zh", "timestamps": True},
     )
     assert missing.status_code == 404
     assert client.get("/api/jobs/deadbeef").status_code == 404

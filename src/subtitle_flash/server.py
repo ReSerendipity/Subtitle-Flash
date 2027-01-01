@@ -285,23 +285,23 @@ def resolve_job_source(raw: str) -> Path:
     if "\x00" in raw:
         raise HTTPException(status_code=400, detail="path 含非法字符")
 
-    candidate = Path(raw)
-    if candidate.is_absolute():
-        resolved = candidate.resolve(strict=False)
+    upload_root = os.path.realpath(UPLOAD_DIR)
+    if os.path.isabs(raw):
+        candidate = raw
     else:
-        if any(part == ".." for part in candidate.parts):
+        if any(part == ".." for part in Path(raw).parts):
             raise HTTPException(status_code=400, detail="path 不允许包含 ..")
-        resolved = (Path(UPLOAD_DIR).resolve() / candidate).resolve(strict=False)
+        candidate = os.path.join(upload_root, raw)
 
-    inside = any(resolved == root or root in resolved.parents for root in allowed_job_roots())
-    if not inside:
-        # 不存在的路径统一 404，避免把目录结构当探测面
-        if not resolved.is_file():
-            raise HTTPException(status_code=404, detail="文件不存在")
-        raise HTTPException(status_code=403, detail="path 只能指向上传目录或显式允许的目录")
-    if not resolved.is_file():
-        raise HTTPException(status_code=404, detail="文件不存在")
-    return resolved
+    # 先 realpath 规范化，再用 startswith 做前缀白名单校验（规范化后的路径才可信）。
+    resolved = os.path.realpath(candidate)
+    for root in (os.path.realpath(str(allowed)) for allowed in allowed_job_roots()):
+        if resolved.startswith(root.rstrip(os.sep) + os.sep):
+            if not os.path.isfile(resolved):
+                raise HTTPException(status_code=404, detail="文件不存在")
+            return Path(resolved)
+    # 越界路径一律 403：不再对未通过白名单的路径做 is_file 探测，避免存在性侧信道。
+    raise HTTPException(status_code=403, detail="path 只能指向上传目录或显式允许的目录")
 
 
 @app.post("/api/upload")
@@ -540,7 +540,10 @@ def get_upload(request: Request, name: str) -> Response:
     """安全读取上传目录中的单个文件：禁止路径穿越与子目录，支持 ETag/Range。"""
     if not name or os.path.basename(name) != name or "/" in name or "\\" in name or name in (".", ".."):
         raise HTTPException(status_code=400, detail="非法文件名")
-    path = os.path.join(UPLOAD_DIR, name)
+    upload_root = os.path.realpath(UPLOAD_DIR)
+    path = os.path.realpath(os.path.join(upload_root, name))
+    if not path.startswith(upload_root + os.sep):
+        raise HTTPException(status_code=400, detail="非法文件名")
     if not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="文件不存在")
     return ranged_file_response(request, path)
