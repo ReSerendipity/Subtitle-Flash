@@ -40,6 +40,11 @@
 </style>
 </head>
 <body>
+<div id="licenseBanner" style="display:none;padding:10px 16px;background:#3a2a12;color:#ffd48a;font:13px/1.5 system-ui,sans-serif">
+  <strong>许可已更新。</strong><span id="licenseText"></span>
+  <a href="/license" target="_blank" style="color:#ffe3b0">查看许可</a>
+  <button id="licenseAccept" type="button" style="margin-left:12px">接受</button>
+</div>
 <header>
   <h1>Subtitle-Flash</h1>
   <span id="engineBadge" class="badge NOT_READY">NOT_READY</span>
@@ -151,28 +156,10 @@ function escapeHtml(value) {
 }
 
 // 时间段文本一律通过 DOM 节点写入（textContent / input.value），不拼接 HTML，避免 XSS。
-function renderSegments(job) {
-  const box = $('segmentsBox');
-  while (box.firstChild) box.removeChild(box.firstChild);
-  if (!job.segments || job.segments.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'empty';
-    empty.textContent = job.status === 'DONE' ? '无识别结果' : '尚未转写';
-    box.appendChild(empty);
-    return;
-  }
-  const table = document.createElement('table');
-  const thead = document.createElement('thead');
-  const headRow = document.createElement('tr');
-  ['时间', '播放', '文本（可编辑）'].forEach(label => {
-    const th = document.createElement('th');
-    th.textContent = label;
-    headRow.appendChild(th);
-  });
-  thead.appendChild(headRow);
-  table.appendChild(thead);
-  const tbody = document.createElement('tbody');
-  job.segments.forEach(seg => {
+const SEGMENT_PAGE_SIZE = 200;
+
+function appendSegmentRows(tbody, segs) {
+  segs.forEach(seg => {
     const tr = document.createElement('tr');
     const tdTime = document.createElement('td');
     tdTime.className = 'time';
@@ -198,8 +185,66 @@ function renderSegments(job) {
     tr.appendChild(tdText);
     tbody.appendChild(tr);
   });
+}
+
+// SUB-03：任务详情只给元数据，分段按 200 条分页拉取，避免 1h 音频一次塞爆首屏。
+async function renderSegments(job) {
+  const box = $('segmentsBox');
+  while (box.firstChild) box.removeChild(box.firstChild);
+
+  let page;
+  try {
+    page = await api(`/api/jobs/${job.id}/segments?offset=0&limit=${SEGMENT_PAGE_SIZE}`);
+  } catch (e) {
+    const err = document.createElement('div');
+    err.className = 'empty';
+    err.textContent = '分段加载失败：' + e.message;
+    box.appendChild(err);
+    return;
+  }
+  if (!page.segments || page.segments.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = job.status === 'DONE' ? '无识别结果' : '尚未转写';
+    box.appendChild(empty);
+    return;
+  }
+  const table = document.createElement('table');
+  const thead = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  ['时间', '播放', '文本（可编辑）'].forEach(label => {
+    const th = document.createElement('th');
+    th.textContent = label;
+    headRow.appendChild(th);
+  });
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+  const tbody = document.createElement('tbody');
   table.appendChild(tbody);
   box.appendChild(table);
+  appendSegmentRows(tbody, page.segments);
+
+  let loaded = page.segments.length;
+  while (loaded < page.total) {
+    const more = document.createElement('button');
+    more.className = 'play';
+    more.textContent = `加载更多（已显示 ${loaded}/${page.total}）`;
+    more.onclick = async () => {
+      more.disabled = true;
+      try {
+        const next = await api(`/api/jobs/${job.id}/segments?offset=${loaded}&limit=${SEGMENT_PAGE_SIZE}`);
+        appendSegmentRows(tbody, next.segments);
+        loaded += next.segments.length;
+        if (loaded >= next.total) more.remove();
+        else more.textContent = `加载更多（已显示 ${loaded}/${next.total}）`;
+      } catch (e) {
+        more.textContent = '加载失败，点击重试';
+      } finally {
+        more.disabled = false;
+      }
+    };
+    box.appendChild(more);
+  }
 }
 
 async function poll() {
@@ -280,6 +325,22 @@ document.querySelectorAll('[data-export]').forEach(btn => {
 });
 
 refreshConfig();
+</script>
+<script>
+(async () => {
+  try {
+    const r = await fetch('/api/license/status');
+    const s = await r.json();
+    if (!s.available || !s.needs_acceptance) return;
+    document.getElementById('licenseText').textContent =
+      ` 许可版本 ${s.product.license_version} / EULA ${s.product.eula_version} 需要重新确认。`;
+    document.getElementById('licenseBanner').style.display = 'block';
+    document.getElementById('licenseAccept').onclick = async () => {
+      const a = await fetch('/api/license/accept', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+      if (a.ok) document.getElementById('licenseBanner').style.display = 'none';
+    };
+  } catch (e) { /* 许可接口不可用时不阻断主流程 */ }
+})();
 </script>
 </body>
 </html>

@@ -23,7 +23,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// 可在发版 / fork 中覆盖：`SUBTITLE_FLASH_UPDATE_REPO=owner/repo`。
 pub const DEFAULT_REPO: &str = "ReSerendipity/Subtitle-Flash";
@@ -33,6 +33,11 @@ pub const ASSET_TEMPLATE: &str = "Subtitle-Flash-Setup-v{version}.exe";
 pub const DATA_PREFIX: &str = "Subtitle-Flash-Data.7z.";
 /// 覆盖 Setup 与全部分卷的校验清单，由 `scripts/build_desktop_bundle.ps1` 生成。
 pub const SUMS_NAME: &str = "SHA256SUMS";
+pub const SUMS_SIG_NAME: &str = "SHA256SUMS.sig";
+/// FAM-07：发布信任根（SSH Ed25519，Windows 自带 ssh-keygen 可验签）。
+const RELEASE_SIGNER_ID: &str = "family-release-2026";
+const RELEASE_ALLOWED_SIGNER: &str =
+    "family-release-2026 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMGlF9rRXZkJ8wXwa/cRV/5xYMHZAKx7f1EV0R/OLacl family-release-2026";
 
 const API_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -40,7 +45,6 @@ const USER_AGENT: &str = "subtitle-flash-updater";
 const STREAM_CHUNK: usize = 64 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const API_HOST: &str = "api.github.com";
-const API_HOSTS: &[&str] = &[API_HOST];
 const ASSET_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
@@ -54,6 +58,7 @@ pub enum AssetKind {
     Setup,
     Data,
     Sums,
+    Signature,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +111,7 @@ struct ReleasePlan {
     version: String,
     changelog: String,
     assets: Vec<UpdateAsset>,
+    signature: UpdateAsset,
     total_bytes: u64,
 }
 
@@ -163,6 +169,7 @@ pub fn is_newer(current: &str, remote: &str) -> bool {
 }
 
 /// 给安装器的参数：`/S` 静默 + `/RELAUNCH` 让安装器装完自动拉起应用。
+#[cfg(test)]
 pub fn installer_args() -> Vec<&'static str> {
     vec!["/S", "/RELAUNCH"]
 }
@@ -198,7 +205,7 @@ fn validate_asset_url(asset: &UpdateAsset) -> Result<()> {
 
 fn client(
     timeout: Duration,
-    allowed_hosts: &'static [&'static str],
+    allowed_hosts: Vec<String>,
 ) -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
@@ -207,7 +214,8 @@ fn client(
             if attempt.previous().len() > MAX_REDIRECTS {
                 return attempt.error("更新请求重定向次数过多");
             }
-            if let Err(error) = validate_https_url(attempt.url(), allowed_hosts) {
+            let allowed: Vec<&str> = allowed_hosts.iter().map(String::as_str).collect();
+            if let Err(error) = validate_https_url(attempt.url(), &allowed) {
                 return attempt.error(error.to_string());
             }
             attempt.follow()
@@ -218,7 +226,8 @@ fn client(
 
 fn asset_sort_key(asset: &UpdateAsset) -> (u8, u32) {
     match asset.kind {
-        AssetKind::Sums => (0, 0),
+        AssetKind::Signature => (0, 0),
+        AssetKind::Sums => (0, 1),
         AssetKind::Setup => (1, 0),
         AssetKind::Data => (2, volume_index(&asset.name).unwrap_or(0)),
     }
@@ -242,11 +251,13 @@ fn validate_set(version: &str, assets: &[UpdateAsset]) -> Result<()> {
             AssetKind::Setup
         } else if asset.name == SUMS_NAME {
             AssetKind::Sums
+        } else if asset.name == SUMS_SIG_NAME {
+            AssetKind::Signature
         } else if volume_index(&asset.name).is_some() {
             AssetKind::Data
         } else {
             return Err(anyhow!(
-                "更新资产集含未知资产 {}（只接受唯一 Setup、连续数据分卷与 {SUMS_NAME}）",
+                "更新资产集含未知资产 {}（只接受唯一 Setup、连续数据分卷、{SUMS_NAME} 与 {SUMS_SIG_NAME}）",
                 asset.name
             ));
         };
@@ -297,24 +308,35 @@ fn plan_release(release: &GhRelease) -> Result<ReleasePlan> {
     }
     let wanted = setup_name(&version);
     let mut assets = Vec::new();
+    let mut signature: Option<UpdateAsset> = None;
     for asset in &release.assets {
+        let is_signature = asset.name == SUMS_SIG_NAME;
         let kind = if asset.name == wanted {
             AssetKind::Setup
         } else if asset.name == SUMS_NAME {
             AssetKind::Sums
+        } else if is_signature {
+            AssetKind::Signature
         } else if volume_index(&asset.name).is_some() {
             AssetKind::Data
         } else {
             // 其它资产（增量 zip、逐文件 .sha256、说明文件等）一律不参与更新。
             continue;
         };
-        assets.push(UpdateAsset {
+        let item = UpdateAsset {
             name: asset.name.clone(),
             url: asset.browser_download_url.clone(),
             size: asset.size,
             kind,
-        });
+        };
+        if is_signature {
+            signature = Some(item);
+        } else {
+            assets.push(item);
+        }
     }
+    let signature = signature.ok_or_else(|| anyhow!("Release 缺少 {SUMS_SIG_NAME}，拒绝未签名更新"))?;
+    validate_asset_url(&signature)?;
     validate_set(&version, &assets)?;
     assets.sort_by_key(asset_sort_key);
     let total_bytes = assets.iter().map(|a| a.size).sum();
@@ -322,22 +344,48 @@ fn plan_release(release: &GhRelease) -> Result<ReleasePlan> {
         version,
         changelog: release.body.clone(),
         assets,
+        signature,
         total_bytes,
     })
 }
 
+/// FAM-12：候选项必须 https、443、无 userinfo、非 IP 字面量。
+fn family_base_candidate(raw: &str) -> Option<String> {
+    let value = family_core::updater::normalize_api_base(raw)?;
+    let url = reqwest::Url::parse(&value).ok()?;
+    let host = url.host_str()?.to_string();
+    validate_https_url(&url, &[host.as_str()]).ok()?;
+    Some(value)
+}
+
+fn family_api_base() -> String {
+    std::env::var("FAMILY_UPDATE_API_BASE")
+        .ok()
+        .and_then(|raw| family_base_candidate(&raw))
+        .unwrap_or_else(|| format!("https://{API_HOST}"))
+}
+
+fn family_api_host() -> String {
+    reqwest::Url::parse(&family_api_base())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_else(|| API_HOST.to_string())
+}
+
 fn api_release_url() -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(&format!(
-        "https://{API_HOST}/repos/{}/releases/latest",
+        "{}/repos/{}/releases/latest",
+        family_api_base(),
         repo_slug()
     ))
     .context("构造 GitHub Release API URL 失败")?;
-    validate_https_url(&url, API_HOSTS)?;
+    let host = family_api_host();
+    validate_https_url(&url, &[host.as_str()])?;
     Ok(url)
 }
 
 fn fetch_latest_release() -> Result<GhRelease> {
-    client(API_TIMEOUT, API_HOSTS)?
+    client(API_TIMEOUT, vec![family_api_host()])?
         .get(api_release_url()?)
         .send()
         .context("检查更新请求失败")?
@@ -362,6 +410,34 @@ pub fn check_update() -> Result<Option<UpdateInfo>> {
         assets: plan.assets,
         total_bytes: plan.total_bytes,
     }))
+}
+
+/// FAM-13：启动静默检查；`FAMILY_AUTO_CHECK_UPDATE=0/false/off/no` 可关。
+fn auto_check_enabled() -> bool {
+    !matches!(
+        std::env::var("FAMILY_AUTO_CHECK_UPDATE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// 启动时调用：失败只记日志，不打断主流程。
+pub fn auto_check(app: AppHandle) {
+    if !auto_check_enabled() {
+        log::info!("自动检查更新已关闭（FAMILY_AUTO_CHECK_UPDATE）");
+        return;
+    }
+    match check_update() {
+        Ok(Some(info)) => {
+            log::info!("发现新版本 v{}", info.version);
+            let _ = app.emit("update-available", &info);
+        }
+        Ok(None) => log::info!("启动自动检查：已是最新版本"),
+        Err(error) => log::warn!("启动自动检查失败（静默）: {error:#}"),
+    }
 }
 
 #[tauri::command]
@@ -396,15 +472,73 @@ pub fn validate_install_target(version: &str, assets: &[UpdateAsset]) -> Result<
     validate_set(version, assets)
 }
 
+/// FAM-13：安装前磁盘预检。Windows 直接问 kernel32，避免 PowerShell 启动开销。
+#[cfg(windows)]
+fn available_disk_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut free = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn available_disk_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn ensure_disk_space(path: &Path, required: u64) -> Result<()> {
+    let margin = 256 * 1024 * 1024;
+    let need = required.saturating_add(margin);
+    if let Some(free) = available_disk_bytes(path) {
+        if free < need {
+            return Err(anyhow!(
+                "磁盘空间不足：更新需要约 {:.1} MiB（含预留），{} 当前可用 {:.1} MiB",
+                need as f64 / 1_048_576.0,
+                path.display(),
+                free as f64 / 1_048_576.0
+            ));
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- 落盘 ----
 
 /// 流式写入 `.part` 临时文件，成功后才原子改名为正式文件。
 ///
 /// 分卷单卷可达 1.9GB，禁止整体读入内存；失败时删除临时文件，已存在的旧正式文件不受影响。
 fn persist_stream<R: Read>(source: &mut R, asset: &UpdateAsset, dir: &Path) -> Result<u64> {
+    persist_stream_at(source, asset, dir, 0)
+}
+
+/// FAM-13：`offset > 0` 表示续传，追加写已有 `.part` 并按总长度校验。
+fn persist_stream_at<R: Read>(
+    source: &mut R,
+    asset: &UpdateAsset,
+    dir: &Path,
+    offset: u64,
+) -> Result<u64> {
     let target = dir.join(&asset.name);
     let temp = dir.join(format!("{}.part", asset.name));
-    let written = write_temp(source, asset, &temp).and_then(|bytes| {
+    let written = write_temp_at(source, asset, &temp, offset).and_then(|bytes| {
         fs::rename(&temp, &target)
             .with_context(|| format!("原子改名 {} 失败", target.display()))?;
         Ok(bytes)
@@ -415,10 +549,21 @@ fn persist_stream<R: Read>(source: &mut R, asset: &UpdateAsset, dir: &Path) -> R
     written
 }
 
-fn write_temp<R: Read>(source: &mut R, asset: &UpdateAsset, temp: &Path) -> Result<u64> {
-    let mut file =
-        File::create(temp).with_context(|| format!("创建临时文件 {} 失败", temp.display()))?;
-    let mut written: u64 = 0;
+fn write_temp_at<R: Read>(
+    source: &mut R,
+    asset: &UpdateAsset,
+    temp: &Path,
+    offset: u64,
+) -> Result<u64> {
+    let mut file = if offset > 0 {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(temp)
+            .with_context(|| format!("打开续传临时文件 {} 失败", temp.display()))?
+    } else {
+        File::create(temp).with_context(|| format!("创建临时文件 {} 失败", temp.display()))?
+    };
+    let mut written: u64 = offset;
     let mut buffer = [0u8; STREAM_CHUNK];
     loop {
         let read = source.read(&mut buffer).context("读取下载流失败")?;
@@ -450,17 +595,31 @@ fn download_asset(
     asset: &UpdateAsset,
     dir: &Path,
 ) -> Result<u64> {
-    let mut response = http
-        .get(&asset.url)
+    let temp = dir.join(format!("{}.part", asset.name));
+    let existing = fs::metadata(&temp).map(|meta| meta.len()).unwrap_or(0);
+    let can_resume = existing > 0 && (asset.size == 0 || existing < asset.size);
+    let mut request = http.get(&asset.url);
+    if can_resume {
+        request = request.header(reqwest::header::RANGE, format!("bytes={existing}-"));
+    }
+    let mut response = request
         .send()
         .with_context(|| format!("下载 {} 失败", asset.name))?
         .error_for_status()
         .with_context(|| format!("下载 {} 返回错误状态", asset.name))?;
+    if can_resume && response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        return persist_stream_at(&mut response, asset, dir, existing);
+    }
+    // 服务端忽略 Range（200）或本来就没得续：整包重下，避免把整包追加到旧分片后面。
+    if can_resume {
+        let _ = fs::remove_file(&temp);
+    }
     persist_stream(&mut response, asset, dir)
 }
 
 fn is_managed_asset_name(name: &str) -> bool {
     name == SUMS_NAME
+        || name == SUMS_SIG_NAME
         || name.starts_with(DATA_PREFIX)
         || (name.starts_with("Subtitle-Flash-Setup-") && name.ends_with(".exe"))
         || name.ends_with(".part")
@@ -471,7 +630,11 @@ fn is_managed_asset_name(name: &str) -> bool {
 /// NSIS 安装段按 `$EXEDIR\Subtitle-Flash-Data.7z.*` 通配复制同目录全部分卷，
 /// 版本目录里多一个旧卷号就会让 7z 解压失败，所以下载前必须先按资产集裁剪。
 fn prune_stale_assets(dir: &Path, assets: &[UpdateAsset]) -> Result<()> {
-    let keep: HashSet<&str> = assets.iter().map(|a| a.name.as_str()).collect();
+    let keep: HashSet<&str> = assets
+        .iter()
+        .map(|a| a.name.as_str())
+        .chain(std::iter::once(SUMS_SIG_NAME))
+        .collect();
     for entry in
         fs::read_dir(dir).with_context(|| format!("读取更新目录 {} 失败", dir.display()))?
     {
@@ -535,9 +698,42 @@ fn parse_sums(text: &str) -> Result<HashMap<String, String>> {
     Ok(map)
 }
 
+/// FAM-07：校验 SHA256SUMS 的 SSH Ed25519 分离签名；失败即拒绝安装。
+fn verify_sums_signature(dir: &Path) -> Result<()> {
+    let allowed = dir.join("allowed_signers");
+    fs::write(&allowed, format!("{RELEASE_ALLOWED_SIGNER}\n"))
+        .context("写入更新信任根失败")?;
+    let sums = fs::File::open(dir.join(SUMS_NAME)).context("打开 SHA256SUMS 失败")?;
+    let sig = dir.join(SUMS_SIG_NAME);
+    if !sig.is_file() {
+        return Err(anyhow!("缺少 {SUMS_SIG_NAME}，拒绝未签名更新"));
+    }
+    let output = std::process::Command::new("ssh-keygen.exe")
+        .args(["-Y", "verify", "-f"])
+        .arg(&allowed)
+        .args(["-I", RELEASE_SIGNER_ID, "-n", "family-release", "-s"])
+        .arg(&sig)
+        .arg("-")
+        .stdin(std::process::Stdio::from(sums))
+        .output()
+        .context("启动签名校验失败")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "SHA256SUMS 签名验证失败，拒绝安装: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 /// 按 SHA256SUMS 逐文件校验 Setup 与全部分卷：清单缺项、文件缺失、字节数不符、
 /// 哈希不符、清单含资产集外文件，任一命中即失败（调用方不得启动安装器）。
 fn verify_asset_set(dir: &Path, assets: &[UpdateAsset]) -> Result<usize> {
+    verify_sums_signature(dir)?;
+    verify_asset_set_hashes(dir, assets)
+}
+
+fn verify_asset_set_hashes(dir: &Path, assets: &[UpdateAsset]) -> Result<usize> {
     let sums_path = dir.join(SUMS_NAME);
     let text = fs::read_to_string(&sums_path)
         .with_context(|| format!("读取 {} 失败", sums_path.display()))?;
@@ -579,6 +775,60 @@ fn verify_asset_set(dir: &Path, assets: &[UpdateAsset]) -> Result<usize> {
     Ok(verified)
 }
 
+const UPDATE_HELPER: &str = r#"
+$ErrorActionPreference='Stop'
+$installer=$env:FAMILY_INSTALLER
+$appDir=$env:FAMILY_APP_DIR
+$result=$env:FAMILY_UPDATE_RESULT
+$exe=$env:FAMILY_APP_EXE
+$health=$env:FAMILY_HEALTH_URL
+$stamp=Get-Date -Format 'yyyyMMdd-HHmmss'
+$backup=Join-Path $env:LOCALAPPDATA "Subtitle-Flash\updates\backup-$stamp"
+New-Item -ItemType Directory -Path $backup -Force | Out-Null
+if (Test-Path (Join-Path $appDir 'app')) {
+  Copy-Item (Join-Path $appDir 'app') (Join-Path $backup 'app') -Recurse -Force
+}
+if (Test-Path $result) { Remove-Item $result -Force }
+$ok=$false
+try {
+  $p=Start-Process -FilePath $installer -ArgumentList '/S','/RELAUNCH' -PassThru -Wait
+  if (Test-Path $result) {
+    try { $j=Get-Content -LiteralPath $result -Raw | ConvertFrom-Json; $ok=[bool]$j.success } catch { $ok=$false }
+  }
+} catch { $ok=$false }
+$healthy=$false
+if ($ok) {
+  if ($health) {
+    for ($i=0; $i -lt 30; $i++) {
+      try {
+        $r=Invoke-WebRequest -UseBasicParsing -Uri $health -TimeoutSec 2
+        if ($r.StatusCode -eq 200) { $healthy=$true; break }
+      } catch {}
+      Start-Sleep -Seconds 1
+    }
+  } else {
+    Start-Sleep -Seconds 3
+    $healthy = [bool](Get-Process -Name 'Subtitle-Flash' -ErrorAction SilentlyContinue)
+  }
+}
+if (-not ($ok -and $healthy)) {
+  if (Test-Path (Join-Path $backup 'app')) {
+    if (Test-Path (Join-Path $appDir 'app')) { Remove-Item (Join-Path $appDir 'app') -Recurse -Force }
+    Copy-Item (Join-Path $backup 'app') (Join-Path $appDir 'app') -Recurse -Force
+  }
+  if (Test-Path $exe) { Start-Process -FilePath $exe | Out-Null }
+  exit 1
+}
+exit 0
+"#;
+
+fn write_update_helper(dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join("family_update.ps1");
+    fs::write(&path, UPDATE_HELPER)?;
+    Ok(path)
+}
+
 /// 下载完整资产集 → 逐文件校验 → 发事件 → 启动安装器 → 有序退出。
 ///
 /// 前端只提供版本号；安装时重新获取可信 Release，绝不使用前端展示的资产列表。
@@ -595,7 +845,11 @@ fn install_blocking(app: &AppHandle, requested_version: &str) -> Result<()> {
     let dir = updates_dir(&plan.version);
     fs::create_dir_all(&dir).with_context(|| format!("创建更新目录 {} 失败", dir.display()))?;
     prune_stale_assets(&dir, &plan.assets)?;
-    let http = client(DOWNLOAD_TIMEOUT, ASSET_HOSTS)?;
+    ensure_disk_space(&dir, plan.total_bytes)?;
+    let http = client(
+        DOWNLOAD_TIMEOUT,
+        ASSET_HOSTS.iter().map(|host| (*host).to_string()).collect(),
+    )?;
 
     let total = plan.assets.len();
     let announced: u64 = plan.assets.iter().map(|a| a.size).sum();
@@ -616,6 +870,18 @@ fn install_blocking(app: &AppHandle, requested_version: &str) -> Result<()> {
         };
         emit_progress(app, "download", &format!("已下载 {}", asset.name), ratio);
     }
+    let written = download_asset(&http, &plan.signature, &dir)?;
+    done += written;
+    emit_progress(
+        app,
+        "download",
+        &format!("已下载 {}", plan.signature.name),
+        if announced + plan.signature.size > 0 {
+            Some((done as f64 / (announced + plan.signature.size) as f64).clamp(0.0, 1.0))
+        } else {
+            None
+        },
+    );
 
     emit_progress(
         app,
@@ -645,7 +911,42 @@ fn install_blocking(app: &AppHandle, requested_version: &str) -> Result<()> {
             "message": "应用即将关闭，安装程序将自动完成更新并重新启动本应用。",
         }),
     );
-    launch_installer(&setup)?;
+    let helper = write_update_helper(&dir)?;
+    let exe = std::env::current_exe().context("无法定位当前程序")?;
+    let app_dir = exe
+        .parent()
+        .ok_or_else(|| anyhow!("无法定位安装目录"))?
+        .to_path_buf();
+    let port = app
+        .try_state::<std::sync::Arc<crate::StartupStore>>()
+        .and_then(|state| state.0.lock().ok().map(|guard| guard.port))
+        .unwrap_or(0);
+    let health = if port > 0 {
+        format!("http://127.0.0.1:{port}/api/config")
+    } else {
+        String::new()
+    };
+    let result_file = dir.join(format!("installer-result-{}.json", plan.version));
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(&helper)
+        .env("FAMILY_INSTALLER", &setup)
+        .env("FAMILY_APP_DIR", &app_dir)
+        .env("FAMILY_UPDATE_RESULT", &result_file)
+        .env("FAMILY_APP_EXE", &exe)
+        .env("FAMILY_HEALTH_URL", &health);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn().context("启动更新助手失败")?;
 
     // 事件已发出、安装器已独立存活；将死的应用无法完成第 7 步，交给安装器。
     std::process::exit(0);
@@ -659,28 +960,6 @@ pub async fn install_update(app: AppHandle, version: String) -> Result<(), Strin
         .await
         .map_err(|e| format!("更新任务异常：{e}"))?
         .map_err(|e| format!("{e:#}"))
-}
-
-#[cfg(windows)]
-pub fn launch_installer(exe: &Path) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(installer_args())
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .context("启动 NSIS 安装器失败")?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn launch_installer(exe: &Path) -> Result<()> {
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(installer_args())
-        .spawn()
-        .context("启动安装器失败")?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -702,7 +981,11 @@ mod tests {
     }
 
     fn release(tag: &str, names: &[&str]) -> GhRelease {
-        let assets: Vec<String> = names
+        let mut all: Vec<&str> = names.to_vec();
+        if !all.contains(&SUMS_SIG_NAME) {
+            all.push(SUMS_SIG_NAME);
+        }
+        let assets: Vec<String> = all
             .iter()
             .map(|name| {
                 format!(
@@ -993,6 +1276,14 @@ mod tests {
     }
 
     #[test]
+    fn verifies_real_signature_when_fixture_present() {
+        let Ok(dir) = std::env::var("SUBTITLE_TEST_SIG_DIR") else {
+            return;
+        };
+        verify_sums_signature(Path::new(&dir)).expect("真实签名应通过校验");
+    }
+
+    #[test]
     fn checksums_require_every_asset_and_matching_hash() {
         let dir = temp_dir("sums");
         let setup = asset("Subtitle-Flash-Setup-v0.2.0.exe", AssetKind::Setup);
@@ -1017,7 +1308,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        assert_eq!(verify_asset_set(&dir, &assets).unwrap(), 3);
+        assert_eq!(verify_asset_set_hashes(&dir, &assets).unwrap(), 3);
 
         // 清单漏掉 002：缺项即失败，不得启动安装器
         fs::write(
@@ -1129,6 +1420,50 @@ mod tests {
         assert!(!dir.join("Subtitle-Flash-Data.7z.001.part").exists());
         assert!(dir.join("notes.txt").is_file());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn family_api_base_candidate_stays_https_only() {
+        assert_eq!(
+            family_base_candidate(" https://mirror.example/family/ "),
+            Some("https://mirror.example/family".to_string())
+        );
+        assert!(family_base_candidate("http://mirror.example").is_none());
+        assert!(family_base_candidate("https://127.0.0.1").is_none());
+        assert!(family_base_candidate("https://mirror.example:8443").is_none());
+        assert!(family_base_candidate("https://user:pw@mirror.example").is_none());
+        assert!(family_base_candidate("https://x/../y").is_none());
+    }
+
+    #[test]
+    fn resume_appends_to_existing_part_and_verifies_total_size() {
+        let dir = std::env::temp_dir().join(format!("subtitle-resume-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let asset = UpdateAsset {
+            name: "Subtitle-Flash-Data.7z.001".into(),
+            url: "https://example.test/data".into(),
+            size: 6,
+            kind: AssetKind::Data,
+        };
+        fs::write(dir.join(format!("{}.part", asset.name)), b"abc").unwrap();
+        let written = persist_stream_at(&mut std::io::Cursor::new(b"def"), &asset, &dir, 3).unwrap();
+        assert_eq!(written, 6);
+        assert_eq!(
+            fs::read(dir.join(&asset.name)).unwrap(),
+            b"abcdef".to_vec()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_space_precheck_rejects_impossible_request() {
+        let dir = std::env::temp_dir().join(format!("subtitle-space-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(ensure_disk_space(&dir, 1).is_ok());
+        let error = ensure_disk_space(&dir, u64::MAX).unwrap_err().to_string();
+        assert!(error.contains("磁盘空间不足"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

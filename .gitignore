@@ -6,7 +6,7 @@ venv/
 .pytest_cache/
 *.egg-info/
 
-# Model weights (never commit; see README/docs-MODELS.md)
+# Model weights (never commit; see docs/MODELS.md)
 models/
 .hf_cache/
 *.safetensors
@@ -15,6 +15,11 @@ models/
 data/uploads/
 data/jobs/
 data/cli_jobs/
+data/job_records/
+data/licenses/
+data/tasks.sqlite3
+data/tasks.sqlite3-shm
+data/tasks.sqlite3-wal
 data/.server_port
 results/
 .scratch/

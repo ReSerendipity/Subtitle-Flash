@@ -354,6 +354,10 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
 
     window::build_main_window(&handle)?;
 
+    // FAM-13：启动静默检查更新（失败只记日志，不阻塞模型启动）。
+    let update_handle = handle.clone();
+    std::thread::spawn(move || updater::auto_check(update_handle));
+
     let startup_handle = handle.clone();
     let startup_state = python_state.clone();
     std::thread::spawn(move || start_python_and_load(&startup_handle, &startup_state));

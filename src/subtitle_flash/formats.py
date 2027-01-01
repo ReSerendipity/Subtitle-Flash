@@ -42,6 +42,8 @@ class Segment:
     end: float
     text: str
     words: List[Word] = field(default_factory=list)
+    speaker: str = ""
+    translation: str = ""
 
     def to_dict(self, include_words: bool = True) -> dict:
         d = {
@@ -49,6 +51,8 @@ class Segment:
             "start": round(self.start, 3),
             "end": round(self.end, 3),
             "text": self.text,
+            "speaker": self.speaker,
+            "translation": self.translation,
         }
         if include_words:
             d["words"] = [w.to_dict() for w in self.words]
@@ -78,11 +82,14 @@ def normalize_segments(segments: List[Segment]) -> List[Segment]:
             continue
         start = _sanitize_time(seg.start)
         end = max(_sanitize_time(seg.end, floor=start + 0.05), start + 0.05)
-        prepared.append((start, end, index, text, seg.words))
+        prepared.append((start, end, index, text, seg.words, seg.speaker, seg.translation))
     prepared.sort(key=lambda item: (item[0], item[1], item[2]))
     return [
-        Segment(id=index, start=start, end=end, text=text, words=list(words))
-        for index, (start, end, _original_index, text, words) in enumerate(prepared, start=1)
+        Segment(
+            id=index, start=start, end=end, text=text,
+            words=list(words), speaker=speaker, translation=translation,
+        )
+        for index, (start, end, _original_index, text, words, speaker, translation) in enumerate(prepared, start=1)
     ]
 
 
@@ -199,7 +206,32 @@ def to_srt(segments: List[Segment]) -> str:
     segs = normalize_segments(segments)
     blocks = []
     for i, seg in enumerate(segs, start=1):
-        blocks.append(f"{i}\n{srt_timestamp(seg.start)} --> {srt_timestamp(seg.end)}\n{seg.text}")
+        blocks.append(f"{i}\n{srt_timestamp(seg.start)} --> {srt_timestamp(seg.end)}\n{_speaker_prefix(seg)}{seg.text}")
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
+
+
+def _speaker_prefix(seg: Segment) -> str:
+    return f"[{seg.speaker}] " if seg.speaker else ""
+
+
+BILINGUAL_TEMPLATES = {"stacked", "inline", "translation-only"}
+
+
+def to_bilingual_srt(segments: List[Segment], template: str = "stacked") -> str:
+    """SUB-07：双语/说话人字幕样式模板；未知模板回退 stacked。"""
+    if template not in BILINGUAL_TEMPLATES:
+        template = "stacked"
+    segs = normalize_segments(segments)
+    blocks = []
+    for i, seg in enumerate(segs, start=1):
+        prefix = _speaker_prefix(seg)
+        if template == "translation-only":
+            body = seg.translation or seg.text
+        elif template == "inline":
+            body = f"{seg.text} / {seg.translation}" if seg.translation else seg.text
+        else:
+            body = f"{seg.text}\n{seg.translation}" if seg.translation else seg.text
+        blocks.append(f"{i}\n{srt_timestamp(seg.start)} --> {srt_timestamp(seg.end)}\n{prefix}{body}")
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
@@ -207,7 +239,7 @@ def to_vtt(segments: List[Segment]) -> str:
     segs = normalize_segments(segments)
     blocks = []
     for seg in segs:
-        blocks.append(f"{vtt_timestamp(seg.start)} --> {vtt_timestamp(seg.end)}\n{seg.text}")
+        blocks.append(f"{vtt_timestamp(seg.start)} --> {vtt_timestamp(seg.end)}\n{_speaker_prefix(seg)}{seg.text}")
     return "WEBVTT\n\n" + "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
@@ -242,7 +274,8 @@ def to_ass(segments: List[Segment]) -> str:
     for seg in segs:
         lines.append(
             "Dialogue: 0,"
-            f"{ass_timestamp(seg.start)},{ass_timestamp(seg.end)},Default,,0,0,0,,"
+            f"{ass_timestamp(seg.start)},{ass_timestamp(seg.end)},Default,"
+            f"{_ass_escape(seg.speaker)},0,0,0,,"
             f"{_ass_escape(seg.text)}"
         )
     return "\n".join(lines) + "\n"

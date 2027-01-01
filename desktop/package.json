@@ -4,6 +4,7 @@
   "private": true,
   "description": "Subtitle-Flash 桌面应用壳（Tauri v2）",
   "scripts": {
+    "clean": "pwsh -NoProfile -File ../../../scripts/clean-build-artifacts.ps1 -Root . -Categories C,D,E,F -Mode Move",
     "tauri": "tauri",
     "dev": "tauri dev",
     "icon": "tauri icon"

@@ -82,7 +82,7 @@
 | `SHA256SUMS` | 覆盖 Setup 与全部分卷（LF 行尾，支持 Git Bash `sha256sum -c`） |
 | `upload-list.json` | 待上传清单（文件名/字节/SHA256/kind） |
 
-构建根：`D:/R5Build/Subtitle-Flash/`（`cargo-target`、`runtime`、`staging`、`dist`、`tmp`、`smoke` 全在 D 盘）。
+构建根：默认 `<仓库根>/build/`，可用 `-BuildRoot` 覆盖；`cargo-target`、`runtime`、`staging`、`dist`、`tmp`、`smoke` 均位于该目录。
 
 ## 6. CLI 与端口文件
 
@@ -118,3 +118,7 @@
   （`workflow_dispatch` 输入 tag，下载 Setup + 全部分卷 + SHA256SUMS 并逐文件校验后实装；
   本机无真实 Release 资产时不声称已跑）。
 - 用词：新用户是「全新安装」，老用户重复运行安装包才是「覆盖安装」；Release 历史资产默认不动。
+
+## FAM-07/08/09 状态
+
+发布清单/安装包必须带 SSH Ed25519 分离签名（`family-release-2026`，命名空间 `family-release`），更新器验签失败即拒绝。安装由 `family_update.ps1` 备份并轮询健康接口，失败回滚。许可接受记录由内置 `family_licensing.py` 持久化。权威细节见仓库 README 的「发布与更新（FAM-07/08/09）」。

@@ -58,6 +58,21 @@ def test_index_page_served():
     assert 'data-export="ass"' in resp.text and "导出 ASS" in resp.text
 
 
+def test_export_snapshot_is_deep_copy():
+    runner = JobRunner(FakeTranscriber("ok"))
+    job = Job(
+        id="snapshot",
+        source="a.wav",
+        language="zh",
+        timestamps=True,
+        segments=[Segment(id=1, start=0.0, end=1.0, text="原文")],
+    )
+    runner.jobs["snapshot"] = job
+    snapshot = runner.snapshot_segments("snapshot")
+    snapshot[0].text = "导出后被改"
+    assert runner.jobs["snapshot"].segments[0].text == "原文"
+
+
 def test_edit_segments_then_export_reflects_edit():
     with open(ZH_WAV, "rb") as f:
         payload = f.read()
@@ -73,12 +88,16 @@ def test_edit_segments_then_export_reflects_edit():
     job_id = created.json()["job_id"]
     job = _wait_done(job_id)
     assert job["status"] == "DONE", job["error"]
-    assert job["segments"], "假引擎应产生时间段"
+    assert "segments" not in job, "任务详情只返回元数据（SUB-03）"
+    assert job["segment_count"] > 0
+    seg_page = client.get(f"/api/jobs/{job_id}/segments?offset=0&limit=50").json()
+    assert seg_page["segments"], "假引擎应产生时间段"
+    assert seg_page["total"] == job["segment_count"]
 
     edited_text = "编辑后的字幕文本"
     put = client.put(
         f"/api/jobs/{job_id}/segments",
-        json=[{"id": job["segments"][0]["id"], "text": edited_text}],
+        json=[{"id": seg_page["segments"][0]["id"], "text": edited_text}],
     )
     assert put.status_code == 200, put.text
     assert put.json()["segments"][0]["text"] == edited_text
@@ -119,6 +138,22 @@ def test_unsupported_upload_and_missing_job_errors():
     )
     assert missing.status_code == 404
     assert client.get("/api/jobs/deadbeef").status_code == 404
+
+
+def test_uploaded_media_supports_etag_and_range():
+    with open(ZH_WAV, "rb") as f:
+        payload = f.read()
+    up = client.post("/api/upload", files={"file": ("range_16k.wav", payload, "audio/wav")})
+    assert up.status_code == 200, up.text
+    url = f"/api/uploads/{os.path.basename(up.json()['path'])}"
+    full = client.get(url)
+    assert full.status_code == 200
+    assert full.headers["accept-ranges"] == "bytes"
+    etag = full.headers["etag"]
+    assert client.get(url, headers={"If-None-Match": etag}).status_code == 304
+    partial = client.get(url, headers={"Range": "bytes=0-3"})
+    assert partial.status_code == 206
+    assert len(partial.content) == 4
 
 
 def _upload_and_transcribe(filename: str) -> str:

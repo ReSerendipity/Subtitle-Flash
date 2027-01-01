@@ -5,29 +5,43 @@ import os
 import re
 import shutil
 import sys
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__
-from .audio import SUPPORTED_EXTENSIONS, find_ffmpeg
+from .audio import AudioError, SUPPORTED_EXTENSIONS, find_ffmpeg, probe
 from .engine import ModelCatalog, build_engine, models_root
 from .formats import (
     SubtitleContractError,
     to_ass,
     to_json,
     to_srt,
+    to_bilingual_srt,
     to_txt,
     to_vtt,
     validate_export_consistency,
     validate_subtitle_contract,
 )
+from .family_task_store import SQLiteTaskStore
+from .family_health import install_healthz
+from .family_media import ranged_file_response
+from .family_security import install_local_security
 from .jobs import STATUS_DONE, JobRunner
+from .translation import (
+    Glossary,
+    TranslationError,
+    build_backend,
+    translate_segments,
+)
+from .diarization import DiarizationUnavailable
 
 ROOT = Path(__file__).resolve().parents[2]  # src/subtitle_flash/server.py -> 项目根
 STATIC_DIR = str(ROOT / "static")
@@ -43,8 +57,18 @@ def data_root() -> Path:
 DATA_DIR = data_root()
 UPLOAD_DIR = str(DATA_DIR / "uploads")
 
+#: 上传与任务的硬上限（SUB-01）：单个文件 4 GiB、单次任务 8 小时。
+MAX_UPLOAD_BYTES = int(os.environ.get("SUBTITLE_FLASH_MAX_UPLOAD_BYTES", 4 * 1024**3))
+MAX_UPLOAD_DIR_BYTES = int(
+    os.environ.get("SUBTITLE_FLASH_MAX_UPLOAD_DIR_BYTES", 20 * 1024**3)
+)
+UPLOAD_RESERVE_BYTES = 512 * 1024**2
+MAX_DURATION_SECONDS = float(os.environ.get("SUBTITLE_FLASH_MAX_DURATION_SECONDS", 8 * 3600.0))
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+
 EXPORT_MEDIA_TYPES = {
     "srt": "application/x-subrip; charset=utf-8",
+    "bilingual": "application/x-subrip; charset=utf-8",
     "vtt": "text/vtt; charset=utf-8",
     "ass": "text/x-ssa; charset=utf-8",
     "txt": "text/plain; charset=utf-8",
@@ -81,15 +105,98 @@ def attachment_header(filename: str) -> str:
 
 catalog = ModelCatalog()
 engine = build_engine(catalog)
-runner = JobRunner(engine)
+TASK_STORE = SQLiteTaskStore(DATA_DIR / "tasks.sqlite3")
+runner = JobRunner(engine, task_store=TASK_STORE, state_dir=DATA_DIR / "job_records")
 
-app = FastAPI(title="Subtitle-Flash", version=__version__)
+
+class WeightVerifier:
+    """后台全量校验权重（SUB-02）：请求路径只读清单，不读 3.7 GB 文件。"""
+
+    def __init__(self, model_catalog: ModelCatalog) -> None:
+        self.catalog = model_catalog
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.state = "idle"
+            self.checked = 0
+            self.total = len(self.catalog.models)
+            self.current = ""
+            self.error = ""
+            self.results: dict[str, str] = {}
+
+    def status(self) -> dict:
+        with self._lock:
+            return {
+                "state": self.state,
+                "checked": self.checked,
+                "total": self.total,
+                "current": self.current,
+                "error": self.error,
+                "models": dict(self.results),
+            }
+
+    def start(self) -> None:
+        with self._lock:
+            if self.state == "running":
+                return
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self.state = "running"
+            self.checked = 0
+            self.current = ""
+            self.error = ""
+            self.results = {}
+        self._thread = threading.Thread(target=self._run, name="weight-verifier", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            for key in list(self.catalog.models):
+                with self._lock:
+                    self.current = self.catalog.models[key].name
+                ok = self.catalog.verify_weight(key)
+                with self._lock:
+                    self.results[key] = "verified" if ok else self.catalog.weight_state(key)
+                    self.checked += 1
+            with self._lock:
+                self.state = "done"
+                self.current = ""
+        except Exception as exc:  # noqa: BLE001 - 校验失败不得拖垮服务
+            with self._lock:
+                self.state = "error"
+                self.error = f"{type(exc).__name__}: {exc}"
+
+
+verifier = WeightVerifier(catalog)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    verifier.start()
+    if not find_ffmpeg():
+        print("[subtitle-flash] 警告：未找到 FFmpeg，MP3/MP4 导入将报错；WAV 仍可用。", file=sys.stderr)
+    yield
+
+
+app = FastAPI(title="Subtitle-Flash", version=__version__, lifespan=lifespan)
+install_local_security(app)
+install_healthz(app, "Subtitle-Flash", __version__, model_state="see /api/config")
 
 
 class TranscribeRequest(BaseModel):
     path: str
     language: str = "auto"
     timestamps: bool = True
+
+
+class TranslateRequest(BaseModel):
+    target: str = "zh"
+    backend: str = "glossary"
+    glossary: list[dict] = []
+    replacements: list[dict] = []
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -103,7 +210,7 @@ def index() -> str:
 def get_config() -> dict:
     engine_status = (
         {"state": "READY", "error": None}
-        if catalog.ready()
+        if catalog.ready_fast()
         else {"state": "NOT_READY", "error": "缺少模型权重，请按 README 下载"}
     )
     if hasattr(engine, "status"):
@@ -112,7 +219,7 @@ def get_config() -> dict:
         except Exception:
             pass
     ffmpeg = find_ffmpeg()
-    missing = catalog.missing_model_names()
+    missing = catalog.missing_model_names_fast()
     models = []
     for key, rec in catalog.models.items():
         models.append(
@@ -126,7 +233,10 @@ def get_config() -> dict:
                 "weight_file": rec.weight_file,
                 "weight_bytes": rec.weight_bytes,
                 "weight_sha256": rec.weight_sha256,
-                "present": catalog.weight_present(key),
+                # SUB-02：这里只读校验清单，不在请求内做全量 SHA256
+                "present": catalog.weight_state(key) != "missing",
+                "verified": catalog.weight_verified(key),
+                "weight_state": catalog.weight_state(key),
                 "role": rec.role,
             }
         )
@@ -135,8 +245,9 @@ def get_config() -> dict:
         "engine": engine.name if hasattr(engine, "name") else catalog.engine,
         "engine_state": engine_status.get("state"),
         "engine_error": engine_status.get("error"),
-        "ready": catalog.ready(),
+        "ready": all(m["present"] for m in models),
         "missing_weights": missing,
+        "weights_verification": verifier.status(),
         "models_dir": str(models_root()),
         "data_dir": str(data_root()),
         "ffmpeg": ffmpeg,
@@ -144,6 +255,53 @@ def get_config() -> dict:
         "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
         "models": models,
     }
+
+
+@app.post("/api/weights/verify")
+def verify_weights() -> dict:
+    """手动触发后台全量校验（权重替换后可查状态）。"""
+    verifier.start()
+    return verifier.status()
+
+
+def allowed_job_roots() -> list[Path]:
+    """任务输入允许的目录：上传目录 + 显式 allowlist（环境变量）。"""
+    roots = [Path(UPLOAD_DIR).resolve()]
+    for raw in os.environ.get("SUBTITLE_FLASH_ALLOWED_DIRS", "").split(os.pathsep):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            roots.append(Path(raw).resolve())
+        except OSError:
+            continue
+    return roots
+
+
+def resolve_job_source(raw: str) -> Path:
+    """SUB-01：任务输入必须落在上传目录或 allowlist 内，拒绝穿越与任意读取。"""
+    if not isinstance(raw, str) or not raw.strip():
+        raise HTTPException(status_code=400, detail="path 不能为空")
+    if "\x00" in raw:
+        raise HTTPException(status_code=400, detail="path 含非法字符")
+
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        resolved = candidate.resolve(strict=False)
+    else:
+        if any(part == ".." for part in candidate.parts):
+            raise HTTPException(status_code=400, detail="path 不允许包含 ..")
+        resolved = (Path(UPLOAD_DIR).resolve() / candidate).resolve(strict=False)
+
+    inside = any(resolved == root or root in resolved.parents for root in allowed_job_roots())
+    if not inside:
+        # 不存在的路径统一 404，避免把目录结构当探测面
+        if not resolved.is_file():
+            raise HTTPException(status_code=404, detail="文件不存在")
+        raise HTTPException(status_code=403, detail="path 只能指向上传目录或显式允许的目录")
+    if not resolved.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return resolved
 
 
 @app.post("/api/upload")
@@ -155,20 +313,86 @@ async def upload(file: UploadFile = File(...)) -> dict:
             detail=f"不支持的格式 {ext}；仅支持 {', '.join(sorted(SUPPORTED_EXTENSIONS))}",
         )
     os.makedirs(UPLOAD_DIR, exist_ok=True)
+    existing = sum(
+        item.stat().st_size
+        for item in Path(UPLOAD_DIR).glob("*")
+        if item.is_file()
+    )
+    declared = getattr(file, "size", None)
+    if declared and existing + declared > MAX_UPLOAD_DIR_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"上传目录配额不足（上限 {MAX_UPLOAD_DIR_BYTES // (1024**3)} GB）",
+        )
+    free = shutil.disk_usage(UPLOAD_DIR).free
+    if free < UPLOAD_RESERVE_BYTES:
+        raise HTTPException(status_code=507, detail="磁盘剩余空间不足，无法写入上传文件")
     dest = os.path.join(UPLOAD_DIR, os.path.basename(file.filename or "upload"))
-    with open(dest, "wb") as out:
-        shutil.copyfileobj(file.file, out)
-    return {"path": dest}
+    part = f"{dest}.part"
+    total = 0
+    try:
+        with open(part, "wb") as out:
+            while True:
+                block = await file.read(UPLOAD_CHUNK_BYTES)
+                if not block:
+                    break
+                total += len(block)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"文件超过上限 {MAX_UPLOAD_BYTES // (1024**2)} MB",
+                    )
+                if existing + total > MAX_UPLOAD_DIR_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"上传目录配额不足（上限 {MAX_UPLOAD_DIR_BYTES // (1024**3)} GB）",
+                    )
+                out.write(block)
+        os.replace(part, dest)
+    finally:
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+    return {"path": dest, "size": total}
 
 
 @app.post("/api/jobs")
 def create_job(req: TranscribeRequest) -> dict:
-    if not os.path.isfile(req.path):
-        raise HTTPException(status_code=404, detail=f"文件不存在：{req.path}")
+    source = resolve_job_source(req.path)
     if req.language not in ("auto", "zh", "en"):
         raise HTTPException(status_code=400, detail="language 必须是 auto/zh/en")
-    job = runner.create(req.path, req.language, bool(req.timestamps))
+    size = source.stat().st_size
+    if size > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文件超过上限 {MAX_UPLOAD_BYTES // (1024**2)} MB",
+        )
+    try:
+        info = probe(str(source))
+    except AudioError as exc:
+        raise HTTPException(status_code=422, detail=f"无法读取媒体：{exc}") from exc
+    if info.duration > MAX_DURATION_SECONDS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"媒体时长超过上限 {MAX_DURATION_SECONDS / 3600:.1f} 小时",
+        )
+    job = runner.create(str(source), req.language, bool(req.timestamps))
     return {"job_id": job.id, "status": job.status}
+
+
+@app.get("/api/tasks")
+def list_tasks(
+    offset: int = 0,
+    limit: int = 50,
+    status: str | None = None,
+    q: str | None = None,
+) -> dict:
+    """FAM-02：统一任务列表，分页/状态/关键词筛选。"""
+    if offset < 0 or limit <= 0:
+        raise HTTPException(status_code=400, detail="offset 必须 >= 0 且 limit > 0")
+    return runner.list_page(offset=offset, limit=limit, status=status, query=q)
 
 
 @app.get("/api/jobs/{job_id}")
@@ -176,7 +400,72 @@ def get_job(job_id: str) -> dict:
     job = runner.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="任务不存在")
-    return job.to_dict()
+    # SUB-03：任务详情只返回元数据，词级/段级数据走分页端点
+    return job.to_dict(include_segments=False)
+
+
+@app.get("/api/jobs/{job_id}/segments")
+def get_job_segments(job_id: str, offset: int = 0, limit: int = 200) -> dict:
+    job = runner.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if offset < 0 or limit <= 0:
+        raise HTTPException(status_code=400, detail="offset 必须 >= 0 且 limit > 0")
+    limit = min(limit, 500)
+    page = job.segments[offset : offset + limit]
+    return {
+        "job_id": job.id,
+        "total": len(job.segments),
+        "offset": offset,
+        "limit": limit,
+        "segments": [s.to_dict(include_words=False) for s in page],
+    }
+
+
+@app.post("/api/jobs/{job_id}/translate")
+def translate_job(job_id: str, req: TranslateRequest) -> dict:
+    """SUB-08：术语表/本地命令翻译；返回副本，不改原任务。"""
+    job = runner.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    try:
+        glossary = Glossary.from_pairs(req.glossary)
+        backend = build_backend(req.backend, glossary)
+        translated = translate_segments(
+            runner.snapshot_segments(job_id),
+            backend=backend,
+            target=req.target,
+            glossary=glossary,
+            replacements=req.replacements,
+        )
+    except TranslationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "job_id": job_id,
+        "target": req.target,
+        "backend": req.backend,
+        "segments": [segment.to_dict(include_words=False) for segment in translated],
+    }
+
+
+@app.post("/api/jobs/{job_id}/diarize")
+def diarize_job(job_id: str) -> dict:
+    """SUB-07：可选说话人分离；未配置本地后端时明确 501，不伪造就绪。"""
+    try:
+        return runner.diarize(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    except DiarizationUnavailable as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from exc
+
+
+@app.put("/api/jobs/{job_id}/translations")
+def apply_translations(job_id: str, translations: List[str]) -> dict:
+    try:
+        changed = runner.apply_translation(job_id, translations)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"job_id": job_id, "changed": changed}
 
 
 @app.post("/api/jobs/{job_id}/cancel")
@@ -196,7 +485,7 @@ def edit_segments(job_id: str, edits: List[dict]) -> dict:
 
 
 @app.get("/api/jobs/{job_id}/export")
-def export(job_id: str, fmt: str = "srt") -> Response:
+def export(job_id: str, fmt: str = "srt", template: str = "stacked") -> Response:
     job = runner.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -204,9 +493,9 @@ def export(job_id: str, fmt: str = "srt") -> Response:
         raise HTTPException(status_code=409, detail="任务尚未完成，无法导出")
     fmt = fmt.lower()
     if fmt not in EXPORT_MEDIA_TYPES:
-        raise HTTPException(status_code=400, detail="fmt 必须是 srt/vtt/ass/txt/json")
+        raise HTTPException(status_code=400, detail="fmt 必须是 srt/bilingual/vtt/ass/txt/json")
     try:
-        segments = validate_subtitle_contract(job.segments)
+        segments = validate_subtitle_contract(runner.snapshot_segments(job_id))
     except SubtitleContractError as exc:
         raise HTTPException(status_code=422, detail=f"字幕契约校验失败：{exc}") from exc
     if fmt in ("srt", "vtt", "ass"):
@@ -216,6 +505,8 @@ def export(job_id: str, fmt: str = "srt") -> Response:
             raise HTTPException(status_code=422, detail=f"{fmt.upper()} 导出一致性校验失败：{exc}") from exc
     if fmt == "srt":
         body = to_srt(segments)
+    elif fmt == "bilingual":
+        body = to_bilingual_srt(segments, template=template)
     elif fmt == "vtt":
         body = to_vtt(segments)
     elif fmt == "ass":
@@ -230,7 +521,7 @@ def export(job_id: str, fmt: str = "srt") -> Response:
             engine=job.engine_name,
             extra={"duration": job.duration, "word_count": len(job.words)},
         )
-    filename = export_filename(job.source, fmt)
+    filename = export_filename(job.source, "srt" if fmt == "bilingual" else fmt)
     return Response(
         content=body,
         media_type=EXPORT_MEDIA_TYPES[fmt],
@@ -241,21 +532,21 @@ def export(job_id: str, fmt: str = "srt") -> Response:
     )
 
 
-@app.on_event("startup")
-def _warn_if_ffmpeg_missing() -> None:
-    if not find_ffmpeg():
-        print("[subtitle-flash] 警告：未找到 FFmpeg，MP3/MP4 导入将报错；WAV 仍可用。", file=sys.stderr)
-
-
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 @app.get("/api/uploads/{name}")
-def get_upload(name: str) -> FileResponse:
-    """安全读取上传目录中的单个文件：禁止路径穿越与子目录。"""
+def get_upload(request: Request, name: str) -> Response:
+    """安全读取上传目录中的单个文件：禁止路径穿越与子目录，支持 ETag/Range。"""
     if not name or os.path.basename(name) != name or "/" in name or "\\" in name or name in (".", ".."):
         raise HTTPException(status_code=400, detail="非法文件名")
     path = os.path.join(UPLOAD_DIR, name)
     if not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="文件不存在")
-    return FileResponse(path)
+    return ranged_file_response(request, path)
+
+
+# FAM-09：许可状态/接受记录；LICENSES 缺失时降级为 available=false，不阻断主流程。
+from .family_licensing import register_license_routes  # noqa: E402
+
+register_license_routes(app, Path(__file__).resolve().parents[2], Path(__file__).resolve().parents[2] / "data" / "licenses")

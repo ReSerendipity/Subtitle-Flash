@@ -23,9 +23,11 @@ from app.integrated_app.cli_output import (  # noqa: E402
     EXIT_USAGE_ERROR,
     Result,
     begin_json_mode,
+    configure_utf8_stdio,
     emit,
     end_json_mode,
 )
+from app.integrated_app.family_cli import handle_meta_command  # noqa: E402
 
 
 def _common_parser() -> argparse.ArgumentParser:
@@ -42,6 +44,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="subtitle", description="Subtitle-Flash CLI：本地语音转字幕与任务编排"
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_help = sub.add_parser("help", help="输出完整命令树；--json 输出机器可读契约")
+    p_help.add_argument("command_path", nargs="*", help="要查看的子命令路径，如 segments edit")
+    sub.add_parser("doctor", help="环境自检：Python/版本源/数据目录/磁盘/端口/发布工具链")
 
     p = sub.add_parser("transcribe", parents=[common], help="转写单个音视频文件")
     p.add_argument("-i", "--input", required=True, help="输入 WAV/MP3/MP4 文件")
@@ -315,7 +321,11 @@ def _main_impl(raw: list[str], as_json: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_utf8_stdio()
     raw = list(sys.argv[1:] if argv is None else argv)
+    meta = handle_meta_command(raw, build_parser(), prog="subtitle")
+    if meta is not None:
+        return meta
     as_json = "--json" in raw
     if as_json:
         raw = [a for a in raw if a != "--json"]
