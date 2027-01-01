@@ -98,7 +98,15 @@ def test_updater_requires_complete_asset_set() -> None:
     assert '.join("updates")' in updater, "下载目录必须落在 <App>\\updates 并按版本分目录"
     assert "reqwest::Url::parse" in updater, "资产 URL 必须按 Url API 解析"
     assert "validate_https_url" in updater and "ASSET_HOSTS" in updater
-    assert "release-assets.githubusercontent.com" in updater
+    hosts_block = re.search(r"const ASSET_HOSTS: &\[&str\] = &\[(.*?)\];", updater, re.S)
+    assert hosts_block is not None, "updater.rs 必须声明 ASSET_HOSTS 白名单"
+    hosts = set(re.findall(r'"([^"]+)"', hosts_block.group(1)))
+    expected_hosts = {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+    assert expected_hosts <= hosts, "资产主机白名单必须保留 GitHub 发布域"
     assert "Policy::custom" in updater and "attempt.previous().len()" in updater
     assert "kind/name 不一致" in updater
     assert "未知资产" in updater, "资产集外文件名必须拒绝，不能只拦额外 exe"

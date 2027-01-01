@@ -30,7 +30,7 @@ def test_job_path_must_stay_inside_uploads():
     missing_outside = client.post(
         "/api/jobs", json={"path": str(ROOT / "nope.wav"), "language": "zh", "timestamps": True}
     )
-    assert missing_outside.status_code == 404, missing_outside.text
+    assert missing_outside.status_code == 403, missing_outside.text
 
 
 def test_upload_oversize_is_rejected_and_partial_removed(monkeypatch):
